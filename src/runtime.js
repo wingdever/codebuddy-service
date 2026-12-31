@@ -22,6 +22,7 @@ import * as config from "./config.js";
 import { finalReport } from "./final-report.js";
 import { openAcpSession } from "./acp-session.js";
 import { checkinAuto, checkinStatus, quotaStatus, readSavedCheckin, readSavedQuota } from "./checkin.js";
+import { projectUpdate } from "./progress.js";
 
 const WEB_ROOT = path.join(PROJECT_ROOT, "web");
 const SESSION_COOKIE = "codebuddy_session";
@@ -260,6 +261,7 @@ export async function startWorkerBridge({
   let stopped = false;
   const subscribers = new Set();
   const active = new Map(); // assignmentId -> { controller, promise }
+  const assignmentProgress = new Map(); // assignmentId -> compact live progress snapshot
   const chatSessions = new Map(); // sessionId -> handle from openChatSession
   const chatPromptAborts = new Map(); // sessionId -> AbortController of the running prompt
   const sessions = new Map(); // sessionKey -> persistent ACP session
@@ -335,23 +337,31 @@ export async function startWorkerBridge({
 
     const creating = (async () => {
       await evictIdleSessions();
-      const handle = await startSession({
-        worker: sessionWorker,
-        cwd,
-        resumeSessionId: resumeSessionId || null,
-        logger: { info: () => {}, warn: (...parts) => log(...parts) },
-      });
       const entry = {
         key,
         cwd,
         workerId: sessionWorker.id,
-        handle,
+        handle: null,
+        currentAssignmentId: null,
         tail: Promise.resolve(),
         busy: 0,
         lastUsedAt: Date.now(),
         closed: false,
         reused: false,
       };
+      const handle = await startSession({
+        worker: sessionWorker,
+        cwd,
+        resumeSessionId: resumeSessionId || null,
+        onUpdate: (update) => {
+          try {
+            const fact = projectUpdate(update);
+            if (fact) noteProgressFact(entry, fact);
+          } catch (_) { /* progress is best-effort */ }
+        },
+        logger: { info: () => {}, warn: (...parts) => log(...parts) },
+      });
+      entry.handle = handle;
       sessions.set(key, entry);
       return entry;
     })();
@@ -467,6 +477,30 @@ export async function startWorkerBridge({
       return sent;
     };
 
+    const noteProgressFact = (entry, fact) => {
+      const aid = entry && entry.currentAssignmentId;
+      if (!aid) return;
+      const prog = assignmentProgress.get(aid);
+      if (!prog) return;
+      const nowIso = new Date().toISOString();
+      prog.updatedAt = nowIso;
+      if (fact.kind === "text") {
+        prog.text = String((prog.text || "") + String(fact.text || "")).slice(-4000);
+        prog.lastKind = "text";
+      } else if (fact.kind === "reasoning") {
+        prog.reasoning = String(fact.text || "").slice(-1000);
+        prog.lastKind = "reasoning";
+      } else if (fact.kind === "tool_call") {
+        const name = String(fact.name || "");
+        const status = String(fact.status || "in_progress");
+        prog.lastTool = { name, status };
+        const prev = prog.tools && prog.tools[prog.tools.length - 1];
+        if (prev && prev.name === name && prev.status !== "completed" && prev.status !== "failed") prev.status = status;
+        else prog.tools = (prog.tools || []).concat([{ name, status }]).slice(-20);
+        prog.lastKind = "tool";
+      }
+    };
+
     const recordReport = (assignmentId, report, meta = {}) => {
       const key = String(assignmentId || "");
       if (!key || settled.has(key)) return { ok: false, duplicate: true };
@@ -492,6 +526,13 @@ export async function startWorkerBridge({
         ],
       );
       const seq = Number(info.lastInsertRowid || 0);
+      const prog = assignmentProgress.get(key);
+      if (prog) {
+        prog.state = String(report.status || "") === "ready" ? "done" : "failed";
+        prog.finishedAt = createdAt;
+        prog.updatedAt = createdAt;
+        if (acpSessionId) prog.acpSessionId = acpSessionId;
+      }
       publish({
         type: "report",
         assignmentId: key,
@@ -708,12 +749,34 @@ export async function startWorkerBridge({
           sessionReplaced: Boolean(resumeSessionId) && !resumed,
         };
       };
+      const progress = {
+        assignmentId,
+        state: "running",
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        acpSessionId: null,
+        text: "",
+        tools: [],
+        lastTool: null,
+        lastKind: "",
+      };
+      assignmentProgress.set(assignmentId, progress);
+      if (assignmentProgress.size > 200) {
+        const oldest = assignmentProgress.keys().next().value;
+        if (oldest && oldest !== assignmentId) assignmentProgress.delete(oldest);
+      }
       const promise = Promise.resolve()
         .then(async () => {
           entry = await acquireSession(sessionKey, cwd, resumeSessionId, instanceWorker);
           return runOnSession(entry, async () => {
             if (controller.signal.aborted) throw new Error("assignment cancelled");
-            return entry.handle.prompt(String(payload.prompt || ""), { signal: controller.signal });
+            entry.currentAssignmentId = assignmentId;
+            if (entry.handle && entry.handle.sessionId) progress.acpSessionId = entry.handle.sessionId;
+            try {
+              return await entry.handle.prompt(String(payload.prompt || ""), { signal: controller.signal });
+            } finally {
+              entry.currentAssignmentId = null;
+            }
           });
         })
         .then((result) => {
@@ -726,6 +789,12 @@ export async function startWorkerBridge({
           }
         })
         .catch(async (err) => {
+          const prog = assignmentProgress.get(assignmentId);
+          if (prog) {
+            prog.state = controller.signal.aborted ? "cancelled" : "failed";
+            prog.error = String((err && err.message) || err);
+            prog.updatedAt = new Date().toISOString();
+          }
           if (entry && typeof entry.handle.isHealthy === "function" && !entry.handle.isHealthy()) {
             await closeSession(entry);
           }
@@ -1007,10 +1076,35 @@ export async function startWorkerBridge({
         });
         return;
       }
+      const progressMatch = route.match(/^\/assignments\/([^/]+)\/progress$/);
+      if (progressMatch && req.method === "GET") {
+        const aid = decodeURIComponent(progressMatch[1]);
+        const row = (db.all(
+          "SELECT seq, assignment_id, status, summary, acp_session_id, created_at FROM worker_reports WHERE assignment_id = ? ORDER BY seq DESC LIMIT 1",
+          [aid],
+        ) || [])[0] || null;
+        json(res, 200, {
+          ok: true,
+          assignmentId: aid,
+          active: active.has(aid),
+          progress: assignmentProgress.get(aid) || null,
+          report: row ? {
+            seq: row.seq,
+            status: row.status,
+            summary: row.summary,
+            acpSessionId: row.acp_session_id || null,
+            createdAt: row.created_at,
+          } : null,
+        });
+        return;
+      }
       const cancelMatch = route.match(/^\/assignments\/([^/]+)\/cancel$/);
       if (cancelMatch && req.method === "POST") {
-        const entry = active.get(decodeURIComponent(cancelMatch[1]));
+        const aid = decodeURIComponent(cancelMatch[1]);
+        const entry = active.get(aid);
         if (!entry) { json(res, 404, { ok: false, error: "assignment not running" }); return; }
+        const prog = assignmentProgress.get(aid);
+        if (prog) { prog.state = "cancelling"; prog.updatedAt = new Date().toISOString(); }
         entry.controller.abort();
         json(res, 200, { ok: true, aborted: true });
         return;

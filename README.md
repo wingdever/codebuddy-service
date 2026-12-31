@@ -86,6 +86,7 @@ node src/cli.js status [--config codebuddy.json]
 | `POST /assignments` | 派工：`{ assignmentId, prompt, cwd?, workspace_id?, instance?, sessionKey?, resumeSessionId? }` |
 | `GET /assignments/subscribe?since=<seq>` | SSE 订阅 `report` / `progress` / `chat` / `chat_end` 帧，支持报告重放 |
 | `POST /assignments/:id/cancel` | 取消在跑 Assignment |
+| `GET /assignments/:id/progress` | 查询某次 Assignment 的进度快照（运行中文本尾段、最近工具调用、ACP 会话 id；含最近报告） |
 | `DELETE /task-sessions/:sessionKey` | 关闭并移除某个 Task 会话 |
 | `GET /sessions` | 最近 50 条直接对话会话：`sessionId`、实例名/ID、标题、创建/更新时间、是否 active |
 | `POST /sessions` | 打开直接对话（`{ cwd?, workspace_id?, instance? }`） |
