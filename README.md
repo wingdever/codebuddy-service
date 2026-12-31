@@ -79,6 +79,7 @@ node src/cli.js status [--config codebuddy.json]
 | `POST /api/logout` | 清除 cookie，公开 |
 | `GET /api/status` | 服务状态、CodeBuddy CLI 版本、登录态与计数 |
 | `GET /api/reports?limit=100` | 最近报告历史（按 seq 倒序） |
+| `/api/sysmgr/*` | 受控代理到本机 `sysmgr`（`http://127.0.0.1:5180/api/*`，复用控制台登录态/bearer 鉴权）；供手机查看安全事实、提议并转交设备签名决定 |
 | `GET /instances` | 列出 worker 实例 |
 | `POST /instances` | 新建实例：`{ workspace_id, workspace, name?, description? }`，序号在 `workspace_id` 内递增 |
 | `DELETE /instances/:workspace_id/:instance` | 删除实例；有运行中 Assignment 或会话时返回 409 |
