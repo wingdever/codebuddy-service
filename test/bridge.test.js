@@ -7,11 +7,42 @@ import { startWorkerBridge } from "../src/runtime.js";
 
 function fakeDb() {
   const rows = [];
+  const chats = new Map();
+  const messages = [];
   let seq = 0;
   return {
     rows,
+    chats,
+    messages,
     run(sql, params = []) {
       if (/CREATE TABLE|ALTER TABLE/.test(sql)) return { changes: 0 };
+      if (/INSERT INTO chat_sessions/.test(sql)) {
+        const [id, workspaceId, instance, cwd, acpSessionId, title, createdAt, updatedAt] = params;
+        chats.set(id, {
+          id, workspace_id: workspaceId, instance, cwd, acp_session_id: acpSessionId,
+          title, created_at: createdAt, updated_at: updatedAt,
+        });
+        return { changes: 1 };
+      }
+      if (/INSERT INTO chat_messages/.test(sql)) {
+        messages.push({ session_id: params[0], role: params[1], content: params[2], created_at: params[3] });
+        return { changes: 1 };
+      }
+      if (/UPDATE chat_sessions SET title = \?/.test(sql)) {
+        const row = chats.get(params[1]);
+        if (row) row.title = params[0];
+        return { changes: 1 };
+      }
+      if (/UPDATE chat_sessions SET updated_at = \?/.test(sql)) {
+        const row = chats.get(params[1]);
+        if (row) row.updated_at = params[0];
+        return { changes: 1 };
+      }
+      if (/UPDATE chat_sessions SET acp_session_id = \?/.test(sql)) {
+        const row = chats.get(params[2]);
+        if (row) { row.acp_session_id = params[0]; row.updated_at = params[1]; }
+        return { changes: 1 };
+      }
       seq += 1;
       rows.push({
         seq,
@@ -34,6 +65,20 @@ function fakeDb() {
           { name: "resumed" },
           { name: "session_replaced" },
         ];
+      }
+      if (/SELECT title FROM chat_sessions WHERE id = \?/.test(sql)) {
+        const row = chats.get(params[0]);
+        return row ? [{ title: row.title }] : [];
+      }
+      if (/SELECT id, workspace_id, instance, cwd, acp_session_id FROM chat_sessions WHERE id = \?/.test(sql)) {
+        const row = chats.get(params[0]);
+        return row ? [row] : [];
+      }
+      if (/SELECT id, workspace_id, instance, cwd, acp_session_id, title, created_at, updated_at FROM chat_sessions ORDER BY/.test(sql)) {
+        return [...chats.values()].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+      }
+      if (/SELECT role, content, created_at FROM chat_messages WHERE session_id = \?/.test(sql)) {
+        return messages.filter((m) => m.session_id === params[0]);
       }
       const since = Number(params[0] || 0);
       return rows.filter((row) => row.seq > since);
@@ -482,6 +527,75 @@ test("service console: static page, cookie login, status, reports and instance d
 
     const auth = await (await fetch(`${bridge.url}/api/auth`, { headers: { Cookie: cookie } })).json();
     assert.equal(auth.authenticated, true);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("chat sessions are listed with persisted messages and can be resumed", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codebuddy-service-chat-"));
+  const configFile = path.join(dir, "codebuddy.json");
+  fs.writeFileSync(configFile, JSON.stringify({ host: "127.0.0.1", port: 0, instances: [] }));
+  const db = fakeDb();
+  const worker = { id: "codebuddy", command: "codebuddy", args: [] };
+  const openWorkerSession = fakeWorkerSessions(() => ({})).openWorkerSession;
+  const seenResume = [];
+  const openChatSession = async ({ worker: chatWorker, cwd, resumeSessionId = null, onUpdate }) => {
+    seenResume.push(resumeSessionId);
+    return {
+      sessionId: resumeSessionId || "acp-chat-1",
+      cwd,
+      resumed: Boolean(resumeSessionId),
+      prompt: async (text) => {
+        onUpdate?.({ kind: "text", text: "echo:" });
+        onUpdate?.({ kind: "text", text });
+        return { stopReason: "end_turn", text: "echo:" + text };
+      },
+      close: async () => {},
+    };
+  };
+  const bridge = await startWorkerBridge({
+    instanceId: "codebuddy",
+    worker,
+    token: "bridge-token",
+    configFile,
+    deps: { ...bridgeDeps(db, openWorkerSession, openChatSession) },
+  });
+  try {
+    const instRes = await fetch(`${bridge.url}/instances`, {
+      method: "POST", headers,
+      body: JSON.stringify({ workspace_id: 1, workspace: dir, name: "work #1" }),
+    });
+    assert.equal(instRes.status, 201);
+
+    const opened = await (await fetch(`${bridge.url}/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ workspace_id: 1, instance: 1 }),
+    })).json();
+    assert.ok(opened.sessionId);
+
+    const prompted = await (await fetch(`${bridge.url}/sessions/${encodeURIComponent(opened.sessionId)}/prompt`, {
+      method: "POST", headers, body: JSON.stringify({ text: "hello" }),
+    })).json();
+    assert.equal(prompted.text, "echo:hello");
+
+    const listed = await (await fetch(`${bridge.url}/sessions`, { headers })).json();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].sessionId, opened.sessionId);
+    assert.equal(listed[0].title, "hello");
+    assert.equal(listed[0].instanceName, "work #1");
+
+    const messages = await (await fetch(`${bridge.url}/sessions/${encodeURIComponent(opened.sessionId)}/messages`, { headers })).json();
+    assert.deepEqual(messages.map((m) => [m.role, m.content]), [["user", "hello"], ["assistant", "echo:hello"]]);
+
+    await fetch(`${bridge.url}/sessions/${encodeURIComponent(opened.sessionId)}`, { method: "DELETE", headers });
+    const resumed = await (await fetch(`${bridge.url}/sessions/${encodeURIComponent(opened.sessionId)}/resume`, {
+      method: "POST", headers,
+    })).json();
+    assert.equal(resumed.resumed, true);
+    assert.equal(seenResume.at(-1), "acp-chat-1");
   } finally {
     await bridge.stop();
     fs.rmSync(dir, { recursive: true, force: true });

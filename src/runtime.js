@@ -380,6 +380,27 @@ export async function startWorkerBridge({
         created_at text NOT NULL
       )`,
     );
+    db.run(
+      `CREATE TABLE IF NOT EXISTS chat_sessions (
+        id text PRIMARY KEY,
+        workspace_id integer,
+        instance integer,
+        cwd text,
+        acp_session_id text,
+        title text NOT NULL DEFAULT '',
+        created_at text NOT NULL,
+        updated_at text NOT NULL
+      )`,
+    );
+    db.run(
+      `CREATE TABLE IF NOT EXISTS chat_messages (
+        id integer PRIMARY KEY AUTOINCREMENT,
+        session_id text NOT NULL,
+        role text NOT NULL,
+        content text NOT NULL,
+        created_at text NOT NULL
+      )`,
+    );
 
     if (sessionIdleMs > 0) {
       sweepTimer = setInterval(() => {
@@ -426,6 +447,36 @@ export async function startWorkerBridge({
         report: { ...report, acpSessionId, sessionKey, resumed, sessionReplaced, createdAt },
       });
       return { ok: true, seq };
+    };
+
+    const recordChatMessage = (sessionId, role, content) => {
+      const nowIso = new Date().toISOString();
+      db.run("INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+        [sessionId, role, String(content || ""), nowIso]);
+      db.run("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", [nowIso, sessionId]);
+    };
+
+    const chatSessionList = () => {
+      const rows = db.all(
+        "SELECT id, workspace_id, instance, cwd, acp_session_id, title, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC LIMIT 50",
+      );
+      let instances = [];
+      try { instances = listInstances(); } catch (_) { instances = []; }
+      const byKey = new Map(instances.map((w) => [`${w.workspace_id}:${w.instance}`, w]));
+      return rows.map((row) => {
+        const worker = byKey.get(`${row.workspace_id}:${row.instance}`);
+        return {
+          sessionId: row.id,
+          workspace_id: row.workspace_id,
+          instance: row.instance,
+          instanceName: worker ? worker.name : `${row.workspace_id}:${row.instance}`,
+          cwd: row.cwd || "",
+          title: row.title || "",
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          active: chatSessions.has(row.id),
+        };
+      });
     };
 
     const launch = async (payload) => {
@@ -772,6 +823,11 @@ export async function startWorkerBridge({
               logger: { info: () => {}, warn: (...parts) => log(...parts) },
             });
             chatSessions.set(sessionId, handle);
+            const nowIso = new Date().toISOString();
+            db.run(
+              "INSERT INTO chat_sessions (id, workspace_id, instance, cwd, acp_session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              [sessionId, instanceWorker.workspace_id, instanceWorker.instance, cwd, handle.sessionId || null, "", nowIso, nowIso],
+            );
             json(res, 201, {
               ok: true,
               sessionId,
@@ -786,6 +842,63 @@ export async function startWorkerBridge({
         return;
       }
 
+      if (route === "/sessions" && req.method === "GET") {
+        try {
+          json(res, 200, chatSessionList());
+        } catch (err) {
+          json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+        }
+        return;
+      }
+
+      const messagesMatch = route.match(/^\/sessions\/([^/]+)\/messages$/);
+      if (messagesMatch && req.method === "GET") {
+        const sessionId = decodeURIComponent(messagesMatch[1]);
+        const rows = db.all(
+          "SELECT role, content, created_at FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+          [sessionId],
+        );
+        json(res, 200, rows.map((row) => ({ role: row.role, content: row.content, createdAt: row.created_at })));
+        return;
+      }
+
+      const resumeMatch = route.match(/^\/sessions\/([^/]+)\/resume$/);
+      if (resumeMatch && req.method === "POST") {
+        const sessionId = decodeURIComponent(resumeMatch[1]);
+        const rows = db.all(
+          "SELECT id, workspace_id, instance, cwd, acp_session_id FROM chat_sessions WHERE id = ?",
+          [sessionId],
+        );
+        if (!rows.length) { json(res, 404, { ok: false, error: "chat session not found" }); return; }
+        const row = rows[0];
+        if (chatSessions.has(sessionId)) {
+          json(res, 200, { ok: true, sessionId, cwd: row.cwd || "", workspace_id: row.workspace_id, instance: row.instance, active: true });
+          return;
+        }
+        try {
+          const instanceWorker = row.workspace_id != null && row.instance != null
+            ? resolveInstance({ workspace_id: row.workspace_id, instance: row.instance })
+            : null;
+          if (!instanceWorker) { json(res, 400, { ok: false, error: "unknown worker instance" }); return; }
+          const cwd = resolvePayloadCwd(row.cwd || instanceWorker.workspace);
+          const handle = await openChat({
+            worker: instanceWorker,
+            cwd,
+            resumeSessionId: row.acp_session_id || null,
+            onUpdate: (fact) => { publish({ type: "chat", sessionId, update: fact }); },
+            logger: { info: () => {}, warn: (...parts) => log(...parts) },
+          });
+          chatSessions.set(sessionId, handle);
+          if (handle.sessionId) {
+            db.run("UPDATE chat_sessions SET acp_session_id = ?, updated_at = ? WHERE id = ?", [handle.sessionId, new Date().toISOString(), sessionId]);
+          }
+          json(res, 200, { ok: true, sessionId, cwd, workspace_id: row.workspace_id, instance: row.instance, resumed: handle.resumed === true });
+        } catch (err) {
+          json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+        }
+        return;
+      }
+
       const promptMatch = route.match(/^\/sessions\/([^/]+)\/prompt$/);
       if (promptMatch && req.method === "POST") {
         const sessionId = decodeURIComponent(promptMatch[1]);
@@ -796,9 +909,17 @@ export async function startWorkerBridge({
           try { payload = JSON.parse(body); }
           catch (_) { json(res, 400, { ok: false, error: "invalid json" }); return; }
           try {
-            const answer = await handle.prompt(String(payload.text || ""));
+            const userText = String(payload.text || "");
+            recordChatMessage(sessionId, "user", userText);
+            const existing = db.all("SELECT title FROM chat_sessions WHERE id = ?", [sessionId]);
+            if (existing.length && !existing[0].title) {
+              const title = userText.replace(/\s+/g, " ").trim().slice(0, 60);
+              db.run("UPDATE chat_sessions SET title = ? WHERE id = ?", [title, sessionId]);
+            }
+            const answer = await handle.prompt(userText);
+            recordChatMessage(sessionId, "assistant", answer.text || "");
             publish({ type: "chat_end", sessionId, stopReason: answer.stopReason });
-            json(res, 200, { ok: true, stopReason: answer.stopReason });
+            json(res, 200, { ok: true, stopReason: answer.stopReason, text: answer.text || "" });
           } catch (err) {
             json(res, 500, { ok: false, error: (err && err.message) || String(err) });
           }

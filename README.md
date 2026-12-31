@@ -63,7 +63,7 @@ node src/cli.js status [--config codebuddy.json]
 
 - 服务状态：在线、CodeBuddy CLI 版本、登录态（凭据文件是否存在）、实例/运行中/会话数
 - 实例：列表、新建（workspace_id + 工作区路径）、删除（有运行中会话时拒绝）
-- 直接对话：选实例开 chat、流式显示文本/推理/工具调用、关闭对话
+- 直接对话：选实例开 chat、流式显示文本/推理/工具调用、关闭对话；会话与消息历史落在 `data/reports-codebuddy.db`（`chat_sessions` / `chat_messages`），重启后可列出并恢复
 - 派工：选实例派一条 Assignment，实时看进度与 Report
 - 报告历史：`GET /api/reports` 的最近 100 条
 
@@ -86,9 +86,12 @@ node src/cli.js status [--config codebuddy.json]
 | `GET /assignments/subscribe?since=<seq>` | SSE 订阅 `report` / `progress` / `chat` / `chat_end` 帧，支持报告重放 |
 | `POST /assignments/:id/cancel` | 取消在跑 Assignment |
 | `DELETE /task-sessions/:sessionKey` | 关闭并移除某个 Task 会话 |
+| `GET /sessions` | 最近 50 条直接对话会话：`sessionId`、实例名/ID、标题、创建/更新时间、是否 active |
 | `POST /sessions` | 打开直接对话（`{ cwd?, workspace_id?, instance? }`） |
-| `POST /sessions/:id/prompt` | 对话发一轮输入 |
-| `DELETE /sessions/:id` | 关闭直接对话 |
+| `POST /sessions/:id/resume` | 恢复历史对话（内存无会话时按记录的 ACP session id 尝试 resume） |
+| `GET /sessions/:id/messages` | 该对话的消息历史（user / assistant） |
+| `POST /sessions/:id/prompt` | 对话发一轮输入；写入消息历史并在首轮自动生成标题 |
+| `DELETE /sessions/:id` | 关闭直接对话并结束 CodeBuddy 进程；会话与历史仍保留在列表里 |
 
 agent 侧通过同级仓库 `../codebuddy-service` 的 `codebuddy.json` 与 `data/service-token` 发现服务，可用 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 覆盖。
 
