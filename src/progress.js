@@ -31,7 +31,10 @@ function toolResult(value) {
 }
 
 function toolName(update) {
-  return update.name || update.title || (update._meta && update._meta["codebuddy.ai/toolName"]) || "";
+  return update.name
+    || (update._meta && update._meta["codebuddy.ai/toolName"])
+    || update.title
+    || "";
 }
 
 export function projectUpdate(update) {

@@ -482,6 +482,16 @@ export async function startWorkerBridge({
       return text && text.length ? text : null;
     };
 
+    const chatResultText = (value) => {
+      let unwrapped = value;
+      if (unwrapped && typeof unwrapped === "object" && !Array.isArray(unwrapped)) {
+        const keys = Object.keys(unwrapped);
+        if (typeof unwrapped.text === "string" && (unwrapped.type === "text" || keys.length <= 2)) unwrapped = unwrapped.text;
+        else if (typeof unwrapped.output === "string" && keys.length <= 2) unwrapped = unwrapped.output;
+      }
+      return chatPayloadText(unwrapped);
+    };
+
     const chatPayloadSummary = (text) => {
       if (!text) return null;
       const compact = text.replace(/\s+/g, " ").trim();
@@ -550,7 +560,7 @@ export async function startWorkerBridge({
         if (!name && toolCallId) name = meta.toolNames.get(toolCallId) || "";
         if (name && toolCallId) meta.toolNames.set(toolCallId, name);
         const inputText = chatPayloadText(fact.input);
-        const resultText = chatPayloadText(fact.result);
+        const resultText = chatResultText(fact.result);
         writeChatToolPayload(sessionId, meta.nextSeq, inputText, resultText);
         return appendChatEvent(sessionId, "tool_call", {
           toolCallId,
