@@ -178,7 +178,7 @@ grep -qx CODEBUDDY.local.md .git/info/exclude || echo CODEBUDDY.local.md >> .git
 
 ### 写回回流（定时同步）
 
-服务器为 `agent` 用户生成 `~/.ssh/id_ed25519_kbtree` 并把公钥作为可写部署公钥加到 Gitee 的 kb-tree 仓库；`~/.ssh/config` 的 `Host gitee.com` 指向这把 key。然后安装定时器：
+Gitee 的部署公钥（DeployKey）只读、不能 push，所以服务器推送 kb-tree 用的是 `agent` 用户的 Gitee 账号级 SSH 公钥 `~/.ssh/id_ed25519_gitee`（加到 Gitee 个人设置 → SSH 公钥；`~/.ssh/config` 的 `Host gitee.com` 指向它）。`id_ed25519_kbtree` 只读 deploy key 可留作 fetch 或删除。然后安装定时器：
 
 ```bash
 cd /home/agent/Projects/codebuddy-service
