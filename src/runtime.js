@@ -222,6 +222,7 @@ export async function startWorkerBridge({
   const subscribers = new Set();
   const active = new Map(); // assignmentId -> { controller, promise }
   const chatSessions = new Map(); // sessionId -> handle from openChatSession
+  const chatPromptAborts = new Map(); // sessionId -> AbortController of the running prompt
   const sessions = new Map(); // sessionKey -> persistent ACP session
   const creatingSessions = new Map(); // sessionKey -> Promise<session>
   const settled = new Set();
@@ -862,6 +863,15 @@ export async function startWorkerBridge({
         return;
       }
 
+      const chatCancelMatch = route.match(/^\/sessions\/([^/]+)\/cancel$/);
+      if (chatCancelMatch && req.method === "POST") {
+        const sessionId = decodeURIComponent(chatCancelMatch[1]);
+        const controller = chatPromptAborts.get(sessionId);
+        if (controller) controller.abort();
+        json(res, 200, { ok: true, stopped: Boolean(controller) });
+        return;
+      }
+
       const resumeMatch = route.match(/^\/sessions\/([^/]+)\/resume$/);
       if (resumeMatch && req.method === "POST") {
         const sessionId = decodeURIComponent(resumeMatch[1]);
@@ -908,6 +918,8 @@ export async function startWorkerBridge({
           let payload;
           try { payload = JSON.parse(body); }
           catch (_) { json(res, 400, { ok: false, error: "invalid json" }); return; }
+          const controller = new AbortController();
+          chatPromptAborts.set(sessionId, controller);
           try {
             const userText = String(payload.text || "");
             recordChatMessage(sessionId, "user", userText);
@@ -916,12 +928,19 @@ export async function startWorkerBridge({
               const title = userText.replace(/\s+/g, " ").trim().slice(0, 60);
               db.run("UPDATE chat_sessions SET title = ? WHERE id = ?", [title, sessionId]);
             }
-            const answer = await handle.prompt(userText);
+            const answer = await handle.prompt(userText, { signal: controller.signal });
             recordChatMessage(sessionId, "assistant", answer.text || "");
             publish({ type: "chat_end", sessionId, stopReason: answer.stopReason });
             json(res, 200, { ok: true, stopReason: answer.stopReason, text: answer.text || "" });
           } catch (err) {
-            json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+            if (controller.signal.aborted) {
+              publish({ type: "chat_end", sessionId, stopReason: "cancelled" });
+              json(res, 200, { ok: true, stopReason: "cancelled", text: "", stopped: true });
+            } else {
+              json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+            }
+          } finally {
+            if (chatPromptAborts.get(sessionId) === controller) chatPromptAborts.delete(sessionId);
           }
         });
         return;
@@ -938,14 +957,21 @@ export async function startWorkerBridge({
       const sessionDelete = route.match(/^\/sessions\/([^/]+)$/);
       if (sessionDelete && req.method === "DELETE") {
         const sessionId = decodeURIComponent(sessionDelete[1]);
+        const forget = url.searchParams.get("forget") === "1";
         const handle = chatSessions.get(sessionId);
-        if (!handle) { json(res, 404, { ok: false, error: "chat session not found" }); return; }
+        if (!handle && !forget) { json(res, 404, { ok: false, error: "chat session not found" }); return; }
         Promise.resolve()
-          .then(() => handle.close())
+          .then(() => (handle ? handle.close() : null))
           .catch(() => {})
           .then(() => {
             chatSessions.delete(sessionId);
-            json(res, 200, { ok: true, closed: true });
+            const controller = chatPromptAborts.get(sessionId);
+            if (controller) controller.abort();
+            if (forget) {
+              db.run("DELETE FROM chat_messages WHERE session_id = ?", [sessionId]);
+              db.run("DELETE FROM chat_sessions WHERE id = ?", [sessionId]);
+            }
+            json(res, 200, { ok: true, closed: Boolean(handle), forgotten: forget });
           });
         return;
       }

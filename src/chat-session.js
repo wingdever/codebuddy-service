@@ -32,8 +32,13 @@ export async function openChatSession({
 
   async function prompt(text, { signal = null } = {}) {
     turnText = "";
-    const result = await session.prompt(text, { signal });
-    return { stopReason: result.stopReason, text: turnText };
+    try {
+      const result = await session.prompt(text, { signal });
+      return { stopReason: result.stopReason, text: turnText };
+    } catch (err) {
+      if (signal && signal.aborted) return { stopReason: "cancelled", text: turnText };
+      throw err;
+    }
   }
 
   return {

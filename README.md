@@ -91,7 +91,8 @@ node src/cli.js status [--config codebuddy.json]
 | `POST /sessions/:id/resume` | 恢复历史对话（内存无会话时按记录的 ACP session id 尝试 resume） |
 | `GET /sessions/:id/messages` | 该对话的消息历史（user / assistant） |
 | `POST /sessions/:id/prompt` | 对话发一轮输入；写入消息历史并在首轮自动生成标题 |
-| `DELETE /sessions/:id` | 关闭直接对话并结束 CodeBuddy 进程；会话与历史仍保留在列表里 |
+| `POST /sessions/:id/cancel` | 中断正在进行的 prompt（结果按 cancelled 收尾） |
+| `DELETE /sessions/:id` | 关闭直接对话并结束 CodeBuddy 进程；会话与历史仍保留在列表里；`?forget=1` 同时删除会话与消息历史 |
 
 agent 侧通过同级仓库 `../codebuddy-service` 的 `codebuddy.json` 与 `data/service-token` 发现服务，可用 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 覆盖。
 
