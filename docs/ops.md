@@ -253,6 +253,26 @@ systemctl --user list-timers codebuddy-checkin.timer --no-pager
 
 令牌过期或接口失败时 `checkin` 退出码为 1 并写入 `data/checkin.json` 与 journal；8443 控制台顶栏也会显示最近一次结果，可直接点「签到」。结果摘要（积分、连签天数、今日是否已签）同时出现在 `GET /api/status` 的 `checkin` 字段。
 
+## 自管理实例 codebuddy-manager
+
+在 `codebuddy-service` 仓库根目录放本地提示词导入（gitignore，不随仓库分发）：
+
+```bash
+cd /home/agent/Projects/codebuddy-service
+printf '@%s/prompts/codebuddy-manager.md\n' /home/agent/Projects/codebuddy-service > CODEBUDDY.local.md
+```
+
+然后通过 HTTP 建实例（workspace 指向 codebuddy-service 仓库根；服务运行中即生效，无需重启）：
+
+```bash
+TOKEN=$(cat data/service-token)
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"workspace_id":4,"workspace":"/home/agent/Projects/codebuddy-service","name":"codebuddy-manager","description":"CodeBuddy 服务自管理：状态、实例、签到、报告、日志"}' \
+  http://127.0.0.1:18870/instances
+```
+
+它会出现在 agent 路由页 worker 列表、8443 控制台实例下拉，以及手机 CodeBuddy 设备的 agent 选择里。它只能通过本机 HTTP API 与只读日志/文档操作服务；不能重启 `codebuddy-service`（会中断自身会话）。
+
 ## agent 侧对接
 
 `agent` core 读取同级 `../codebuddy-service/codebuddy.json` 的 `host`/`port` 与 `data/service-token`，经 HTTP/SSE 拉实例、派工、订阅 Report。路由页只显示服务在线/离线状态，不提供启停按钮；启停由本服务的 systemd unit 负责。环境变量 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 可覆盖发现结果。

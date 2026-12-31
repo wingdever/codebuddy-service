@@ -102,6 +102,10 @@ agent 侧通过同级仓库 `../codebuddy-service` 的 `codebuddy.json` 与 `dat
 
 `scripts/kb-sync.sh` 配合 `deploy/kb-tree-sync.service.tpl` / `kb-tree-sync.timer.tpl` 定时把服务器 kb-tree 的写回 commit、合并上游、重建索引并 push 回主库，详见 [`docs/ops.md`](docs/ops.md)。
 
+## 自管理实例 codebuddy-manager
+
+`prompts/codebuddy-manager.md` 定义一个自管理 worker：在工作区根放 `CODEBUDDY.local.md`（内容 `@/绝对路径/prompts/codebuddy-manager.md`，已 gitignore）并以两个仓库同级目录的 codebuddy-service 为 workspace 建实例即可。它通过本机 HTTP API 查状态、签到、增删实例、看报告与日志、派工；禁止重启自身服务或打印令牌。详见 [`docs/ops.md`](docs/ops.md)。
+
 ## 服务器只读审查
 
 `prompts/server-audit.md` 是只读安全审查提示词；`scripts/server-audit.js` 向 `server-audit` 实例派发一次审查 Assignment，结果进入服务的报告历史（控制台「报告历史」可看）。`deploy/server-audit.service.tpl` / `server-audit.timer.tpl` 默认每天 04:00 触发。详见 [`docs/ops.md`](docs/ops.md)。
