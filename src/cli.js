@@ -23,7 +23,7 @@ import { tokenFile } from "./token.js";
 import { startWorkerBridge } from "./runtime.js";
 import { openAcpSession } from "./acp-session.js";
 import { openChatSession } from "./chat-session.js";
-import { checkinAuto, checkinStatus } from "./checkin.js";
+import { checkinAuto, checkinStatus, quotaStatus } from "./checkin.js";
 
 function parseArgs(argv) {
   const out = { command: null, positionals: [], config: CONFIG_FILE, host: null, port: null, quiet: false, json: false, help: false };
@@ -53,6 +53,7 @@ Commands:
   instances                   list worker instances from the config
   status                      show config, service token, CLI and login state
   checkin [status]            daily CodeBuddy check-in (default: check then claim)
+  quota                       remaining CodeBuddy account credits
 
 Options:
   --config <file>             config file (default: <repo>/codebuddy.json)
@@ -142,6 +143,13 @@ function printStatus(args) {
   ].join("\n") + "\n");
 }
 
+async function runQuota(args) {
+  const result = await quotaStatus();
+  if (args.json) process.stdout.write(JSON.stringify(result) + "\n");
+  else process.stdout.write(`${result.report || result.result}\n`);
+  if (!result.ok) process.exitCode = 1;
+}
+
 async function runCheckin(args) {
   const action = args.positionals[0] || "auto";
   const result = action === "status" ? await checkinStatus() : await checkinAuto();
@@ -161,6 +169,7 @@ async function main() {
   if (args.command === "instances") return printInstances(args);
   if (args.command === "status") return printStatus(args);
   if (args.command === "checkin") return runCheckin(args);
+  if (args.command === "quota") return runQuota(args);
   throw new Error(`unknown command "${args.command}"`);
 }
 

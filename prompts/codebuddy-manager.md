@@ -13,6 +13,8 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18870/api/status
 # 每日签到
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18870/api/checkin
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18870/api/checkin
+# 剩余积分（余额，不是累计签到积分）
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18870/api/quota
 # 实例管理
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18870/instances
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \

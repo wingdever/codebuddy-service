@@ -5,6 +5,7 @@
   var state = {
     status: null,
     checkin: null,
+    quota: null,
     instances: [],
     chatSessionId: null,
     chatBusy: false,
@@ -78,21 +79,28 @@
     line.appendChild(el("span", null, "实例 " + s.instances + " · 运行中 " + s.running + " · 会话 " + s.sessions));
 
     var c = state.checkin;
-    if (c && c.snapshot) {
-      var snap = c.snapshot;
-      line.appendChild(el("span", null, "积分 " + (snap.total_credits != null ? snap.total_credits : "?")
-        + " · 连签 " + (snap.streak_days != null ? snap.streak_days : "?") + " 天"
-        + (snap.checked_in ? " · 今日已签" : " · 今日未签")));
+    var q = state.quota;
+    if ((c && c.snapshot) || (q && q.ok)) {
+      var snap = c && c.snapshot;
+      var text = q && q.ok ? ("剩余积分 " + q.remaining + (q.plan ? "（" + q.plan + "）" : ""))
+        : ("积分 " + (snap && snap.total_credits != null ? snap.total_credits : "?"));
+      if (snap) {
+        text += " · 连签 " + (snap.streak_days != null ? snap.streak_days : "?") + " 天"
+          + (snap.checked_in ? " · 今日已签" : " · 今日未签");
+      }
+      line.appendChild(el("span", null, text));
     } else if (c) {
       line.appendChild(el("span", null, "签到：" + (c.report || c.result || "未知")));
     }
   }
 
   function refreshCheckin() {
-    return request("/api/checkin").then(function (result) {
-      state.checkin = { snapshot: result.snapshot || null, result: result.result, report: result.report };
-      renderStatus();
-    }).catch(function () {});
+    return Promise.all([
+      request("/api/checkin").then(function (result) {
+        state.checkin = { snapshot: result.snapshot || null, result: result.result, report: result.report };
+      }).catch(function () {}),
+      request("/api/quota").then(function (result) { state.quota = result; }).catch(function () {}),
+    ]).then(renderStatus);
   }
 
   // ---- instances ----
@@ -375,7 +383,8 @@
     button.disabled = true;
     request("/api/checkin", { method: "POST" }).then(function (result) {
       state.checkin = { snapshot: result.snapshot || null, result: result.result, report: result.report };
-      renderStatus();
+      return refreshCheckin().then(function () { return result; });
+    }).then(function (result) {
       window.alert(result.report || result.result || "已完成");
     }).catch(function (err) { window.alert("签到失败：" + err.message); })
       .then(function () { button.disabled = false; });

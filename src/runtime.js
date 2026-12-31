@@ -21,7 +21,7 @@ import { DATA_DIR, CONFIG_FILE, PROJECT_ROOT } from "./paths.js";
 import * as config from "./config.js";
 import { finalReport } from "./final-report.js";
 import { openAcpSession } from "./acp-session.js";
-import { checkinAuto, checkinStatus, readSavedCheckin } from "./checkin.js";
+import { checkinAuto, checkinStatus, quotaStatus, readSavedCheckin, readSavedQuota } from "./checkin.js";
 
 const WEB_ROOT = path.join(PROJECT_ROOT, "web");
 const SESSION_COOKIE = "codebuddy_session";
@@ -675,7 +675,16 @@ export async function startWorkerBridge({
           chatSessions: chatSessions.size,
           sessions: sessions.size,
           checkin: readSavedCheckin(),
+          quota: readSavedQuota(),
         });
+        return;
+      }
+      if (route === "/api/quota" && req.method === "GET") {
+        try {
+          json(res, 200, await quotaStatus());
+        } catch (err) {
+          json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+        }
         return;
       }
       if (route === "/api/checkin" && req.method === "GET") {

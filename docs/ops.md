@@ -236,6 +236,7 @@ systemctl --user enable --now server-audit.timer
 cd /home/agent/Projects/codebuddy-service
 node src/cli.js checkin --json            # 查状态，未签则领取
 node src/cli.js checkin status --json     # 只查不领
+node src/cli.js quota --json              # 查账户剩余积分（余额，不是累计签到积分）
 ```
 
 安装每天 08:05 的定时签到：

@@ -15,6 +15,7 @@ import { DATA_DIR } from "./paths.js";
 const DEFAULT_ENDPOINT = "https://copilot.tencent.com";
 const TIMEOUT_MS = 25000;
 const STATE_FILE = path.join(DATA_DIR, "checkin.json");
+const QUOTA_FILE = path.join(DATA_DIR, "quota.json");
 
 export function authFile() {
   if (process.env.CODEBUDDY_AUTH_FILE) return process.env.CODEBUDDY_AUTH_FILE;
@@ -121,6 +122,78 @@ export function readSavedCheckin() {
   } catch (_) {
     return null;
   }
+}
+
+export function readSavedQuota() {
+  try {
+    return JSON.parse(fs.readFileSync(QUOTA_FILE, "utf8"));
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveQuota(state) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = `${QUOTA_FILE}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, QUOTA_FILE);
+  } catch (_) {
+    // The live result still returns even when the cache cannot be written.
+  }
+}
+
+// Remaining account credits from the billing summary endpoint
+// (/billing/meter/get-user-resource-summary, no /v2). This is the "剩余积分"
+// shown by the client, unlike check-in total_credits which is cumulative.
+export async function quotaStatus() {
+  const loaded = readSession();
+  if (loaded.error) {
+    const result = { ok: false, result: "AUTH_ERROR", report: loaded.error, needs_attention: true, at: new Date().toISOString() };
+    saveQuota(result);
+    return result;
+  }
+  const { session, token } = loaded;
+  const endpoint = endpointOf(session).replace(/\/+$/, "");
+  const response = await postJson(`${endpoint}/billing/meter/get-user-resource-summary`, headersOf(session, token), { retries: [1000] });
+  let result;
+  if (response.code === 401 || response.code === 403) {
+    result = { ok: false, result: "AUTH_ERROR", report: "登录态已失效，请重新登录 CodeBuddy", needs_attention: true };
+  } else if (response.code === -1) {
+    result = { ok: false, result: "NETWORK", report: `网络不可达：${(response.body && response.body.error) || ""}` };
+  } else if (response.code < 200 || response.code >= 300) {
+    result = { ok: false, result: "ERROR", report: `积分接口返回异常（HTTP ${response.code}）`, http: response.code };
+  } else {
+    const body = response.body || {};
+    if (body.code !== undefined && Number(body.code) !== 0) {
+      result = { ok: false, result: "ERROR", report: `积分接口返回失败：${body.msg || body.code}` };
+    } else {
+      const data = body.data || {};
+      const total = Number(data.TotalCredits || 0);
+      const remaining = Number.isFinite(total) ? Math.round(total) : 0;
+      const groups = Array.isArray(data.CreditGroups) ? data.CreditGroups.map((g) => ({
+        kind: g.Kind || "",
+        name: g.Name || "",
+        unit: g.CapacityUnit || "credits",
+        total: Number(g.CycleTotalCapacity || 0),
+        remain: Number(g.CycleRemainCapacity || 0),
+        used: Number(g.CycleUsedCapacity || 0),
+      })) : [];
+      const plan = String(data.SubscriptionPackageName || "");
+      result = {
+        ok: true,
+        result: "OK",
+        remaining,
+        totalCredits: Number.isFinite(total) ? Math.round(total * 100) / 100 : 0,
+        plan,
+        isPaidUser: Boolean(data.IsPaidUser),
+        groups,
+        report: `剩余积分 ${remaining}${plan ? `（${plan}）` : ""}`,
+      };
+    }
+  }
+  saveQuota({ ...result, at: new Date().toISOString() });
+  return result;
 }
 
 function snapshotFromData(data) {
@@ -259,4 +332,4 @@ export async function checkinAuto() {
   return result;
 }
 
-export default { authFile, checkinStatus, checkinAuto, readSavedCheckin };
+export default { authFile, checkinStatus, checkinAuto, quotaStatus, readSavedCheckin, readSavedQuota };
