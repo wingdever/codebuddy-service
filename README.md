@@ -48,6 +48,15 @@ node src/cli.js status [--config codebuddy.json]
 
 `serve` 启动常驻服务（systemd unit 的入口）；`instances` 列出当前实例；`status` 显示配置、token、CodeBuddy CLI 版本与登录态。
 
+## 每日签到与免费额度
+
+`src/checkin.js` 复用服务端 CodeBuddy CLI 的 OAuth 凭据（`~/.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`，可用 `CODEBUDDY_AUTH_FILE` 覆盖），完成 WorkBuddy「Buddy 加油站」每日签到领积分：先查 `checkin-activity-status`，未签再领 `daily-checkin`，结果与最近状态缓存在 `data/checkin.json`。
+
+- CLI：`node src/cli.js checkin [--json]`（默认查后领）；`node src/cli.js checkin status --json`（只查不领）。
+- HTTP：`GET /api/checkin` 实时查状态；`POST /api/checkin` 签到；`/api/status` 附带上次结果。
+- 控制台：顶栏显示积分、连续签到天数、今日是否已签，并提供「签到」按钮。
+- 定时：`deploy/codebuddy-checkin.service.tpl` + `.timer.tpl` 默认每天 08:05 自动签到（`Persistent=true` 补跑）。
+
 ## Web 控制台
 
 服务自带一个零依赖的控制台（`web/`）：`GET /` 返回页面，用 `data/service-token` 经 `POST /api/login` 登录（`codebuddy_session` 签名 cookie，HttpOnly、SameSite=Strict，7 天）。页面包含：

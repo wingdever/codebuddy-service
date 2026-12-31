@@ -23,21 +23,24 @@ import { tokenFile } from "./token.js";
 import { startWorkerBridge } from "./runtime.js";
 import { openAcpSession } from "./acp-session.js";
 import { openChatSession } from "./chat-session.js";
+import { checkinAuto, checkinStatus } from "./checkin.js";
 
 function parseArgs(argv) {
-  const out = { command: null, config: CONFIG_FILE, host: null, port: null, quiet: false, help: false };
+  const out = { command: null, positionals: [], config: CONFIG_FILE, host: null, port: null, quiet: false, json: false, help: false };
   const rest = argv.slice();
   if (rest[0] && !rest[0].startsWith("-")) out.command = rest.shift();
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
     if (arg === "--help" || arg === "-h") out.help = true;
     else if (arg === "--quiet") out.quiet = true;
+    else if (arg === "--json") out.json = true;
     else if (arg === "--config") out.config = path.resolve(rest[++i] || "");
     else if (arg.startsWith("--config=")) out.config = path.resolve(arg.slice("--config=".length));
     else if (arg === "--host") out.host = rest[++i];
     else if (arg.startsWith("--host=")) out.host = arg.slice("--host=".length);
     else if (arg === "--port") out.port = Number(rest[++i]);
     else if (arg.startsWith("--port=")) out.port = Number(arg.slice("--port=".length));
+    else if (!arg.startsWith("-")) out.positionals.push(arg);
     else throw new Error(`unknown argument "${arg}"`);
   }
   return out;
@@ -49,9 +52,11 @@ Commands:
   serve                       run the long-lived CodeBuddy worker service
   instances                   list worker instances from the config
   status                      show config, service token, CLI and login state
+  checkin [status]            daily CodeBuddy check-in (default: check then claim)
 
 Options:
   --config <file>             config file (default: <repo>/codebuddy.json)
+  --json                      machine-readable output (checkin)
   --host <addr>               override listen host (127.0.0.1 or 0.0.0.0)
   --port <n>                  override listen port
   --quiet                     suppress request logs (serve only)`;
@@ -137,6 +142,15 @@ function printStatus(args) {
   ].join("\n") + "\n");
 }
 
+async function runCheckin(args) {
+  const action = args.positionals[0] || "auto";
+  const result = action === "status" ? await checkinStatus() : await checkinAuto();
+  if (args.json) process.stdout.write(JSON.stringify(result) + "\n");
+  else process.stdout.write(`${result.report || result.result}\n`);
+  const ok = ["CLAIMED", "ALREADY", "INACTIVE"].includes(result.result || (result.snapshot && result.snapshot.checked_in ? "ALREADY" : ""));
+  if (!ok) process.exitCode = 1;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help || !args.command) {
@@ -146,6 +160,7 @@ async function main() {
   if (args.command === "serve") return serve(args);
   if (args.command === "instances") return printInstances(args);
   if (args.command === "status") return printStatus(args);
+  if (args.command === "checkin") return runCheckin(args);
   throw new Error(`unknown command "${args.command}"`);
 }
 

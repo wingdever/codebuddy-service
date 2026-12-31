@@ -228,6 +228,31 @@ systemctl --user enable --now server-audit.timer
 
 手动立即审查：`systemctl --user start server-audit.service`（只派工，不等结果）；报告出现在 8443 控制台「报告历史」或 `GET /api/reports`。定时任务只负责派发，审查报告不会自动通知到手机，也不会自动执行修复。
 
+## 每日签到
+
+服务自身就能签到，无需桌面脚本：它读取本机 CodeBuddy CLI 的 OAuth 凭据并调用签到接口。
+
+```bash
+cd /home/agent/Projects/codebuddy-service
+node src/cli.js checkin --json            # 查状态，未签则领取
+node src/cli.js checkin status --json     # 只查不领
+```
+
+安装每天 08:05 的定时签到：
+
+```bash
+node scripts/render-service.js deploy/codebuddy-checkin.service.tpl \
+  --var REPO_ROOT=/home/agent/Projects/codebuddy-service \
+  --var NODE_BIN=/usr/bin/node \
+  > ~/.config/systemd/user/codebuddy-checkin.service
+cp deploy/codebuddy-checkin.timer.tpl ~/.config/systemd/user/codebuddy-checkin.timer
+systemctl --user daemon-reload
+systemctl --user enable --now codebuddy-checkin.timer
+systemctl --user list-timers codebuddy-checkin.timer --no-pager
+```
+
+令牌过期或接口失败时 `checkin` 退出码为 1 并写入 `data/checkin.json` 与 journal；8443 控制台顶栏也会显示最近一次结果，可直接点「签到」。结果摘要（积分、连签天数、今日是否已签）同时出现在 `GET /api/status` 的 `checkin` 字段。
+
 ## agent 侧对接
 
 `agent` core 读取同级 `../codebuddy-service/codebuddy.json` 的 `host`/`port` 与 `data/service-token`，经 HTTP/SSE 拉实例、派工、订阅 Report。路由页只显示服务在线/离线状态，不提供启停按钮；启停由本服务的 systemd unit 负责。环境变量 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 可覆盖发现结果。

@@ -4,6 +4,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var state = {
     status: null,
+    checkin: null,
     instances: [],
     chatSessionId: null,
     chatBusy: false,
@@ -75,6 +76,23 @@
     line.appendChild(login);
 
     line.appendChild(el("span", null, "实例 " + s.instances + " · 运行中 " + s.running + " · 会话 " + s.sessions));
+
+    var c = state.checkin;
+    if (c && c.snapshot) {
+      var snap = c.snapshot;
+      line.appendChild(el("span", null, "积分 " + (snap.total_credits != null ? snap.total_credits : "?")
+        + " · 连签 " + (snap.streak_days != null ? snap.streak_days : "?") + " 天"
+        + (snap.checked_in ? " · 今日已签" : " · 今日未签")));
+    } else if (c) {
+      line.appendChild(el("span", null, "签到：" + (c.report || c.result || "未知")));
+    }
+  }
+
+  function refreshCheckin() {
+    return request("/api/checkin").then(function (result) {
+      state.checkin = { snapshot: result.snapshot || null, result: result.result, report: result.report };
+      renderStatus();
+    }).catch(function () {});
   }
 
   // ---- instances ----
@@ -331,7 +349,7 @@
     return Promise.all([
       request("/api/status").then(function (s) { state.status = s; renderStatus(); }),
       request("/instances").then(function (list) { state.instances = Array.isArray(list) ? list : []; renderInstances(); }),
-    ]).catch(function (err) { $("instance-error").textContent = err.message; });
+    ]).then(refreshCheckin).catch(function (err) { $("instance-error").textContent = err.message; });
   }
 
   function init() {
@@ -350,6 +368,17 @@
     }).catch(function (err) {
       $("login-error").textContent = err.message === "unauthorized" ? "令牌不正确" : err.message;
     });
+  });
+
+  $("checkin-btn").addEventListener("click", function () {
+    var button = $("checkin-btn");
+    button.disabled = true;
+    request("/api/checkin", { method: "POST" }).then(function (result) {
+      state.checkin = { snapshot: result.snapshot || null, result: result.result, report: result.report };
+      renderStatus();
+      window.alert(result.report || result.result || "已完成");
+    }).catch(function (err) { window.alert("签到失败：" + err.message); })
+      .then(function () { button.disabled = false; });
   });
 
   $("logout-btn").addEventListener("click", function () {
