@@ -92,7 +92,7 @@ node src/cli.js status [--config codebuddy.json]
 | `GET /sessions/:id/events?since=<seq>` | 该对话的事件流（`seq > since`）：`user`、`text`、`reasoning`、`tool_call`、`turn_end`；用于历史回看与断线补发 |
 | `GET /sessions/:id/events/:seq/payload` | 按需取某个工具调用事件的输入 / 结果正文 |
 | `GET /sessions/:id/messages` | 该对话的文本消息视图（user / assistant） |
-| `POST /sessions/:id/prompt` | 对话发一轮输入；写入消息历史并在首轮自动生成标题 |
+| `POST /sessions/:id/prompt` | 对话发一轮输入；内存无活跃句柄时按已存 ACP session id 自动恢复会话；写入事件与文本历史并在首轮自动生成标题 |
 | `POST /sessions/:id/cancel` | 中断正在进行的 prompt（结果按 cancelled 收尾） |
 | `DELETE /sessions/:id` | 关闭直接对话并结束 CodeBuddy 进程；会话与历史仍保留在列表里；`?forget=1` 同时删除会话与消息历史 |
 

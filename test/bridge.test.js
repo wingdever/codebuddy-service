@@ -634,6 +634,15 @@ test("chat sessions are listed with persisted messages and can be resumed", asyn
     })).json();
     assert.equal(resumed.resumed, true);
     assert.equal(seenResume.at(-1), "acp-chat-1");
+
+    await fetch(`${bridge.url}/sessions/${encodeURIComponent(opened.sessionId)}`, { method: "DELETE", headers });
+    const resumedCount = seenResume.length;
+    const promptedAgain = await (await fetch(`${bridge.url}/sessions/${encodeURIComponent(opened.sessionId)}/prompt`, {
+      method: "POST", headers, body: JSON.stringify({ text: "again" }),
+    })).json();
+    assert.equal(promptedAgain.text, "echo:again");
+    assert.equal(seenResume.length, resumedCount + 1);
+    assert.equal(seenResume.at(-1), "acp-chat-1");
   } finally {
     await bridge.stop();
     fs.rmSync(dir, { recursive: true, force: true });

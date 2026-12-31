@@ -590,6 +590,39 @@ export async function startWorkerBridge({
       return event;
     };
 
+    // Re-open a stored chat session on the CodeBuddy side only when it is
+    // actually needed (a new prompt or an explicit resume), not for viewing.
+    const reopenChatSession = async (sessionId) => {
+      const rows = db.all(
+        "SELECT id, workspace_id, instance, cwd, acp_session_id FROM chat_sessions WHERE id = ?",
+        [sessionId],
+      );
+      if (!rows.length) return null;
+      const existing = chatSessions.get(sessionId);
+      if (existing) return existing;
+      const row = rows[0];
+      const instanceWorker = row.workspace_id != null && row.instance != null
+        ? resolveInstance({ workspace_id: row.workspace_id, instance: row.instance })
+        : null;
+      if (!instanceWorker) throw new Error("unknown worker instance");
+      const cwd = resolvePayloadCwd(row.cwd || instanceWorker.workspace);
+      const handle = await openChat({
+        worker: instanceWorker,
+        cwd,
+        resumeSessionId: row.acp_session_id || null,
+        onUpdate: (fact) => { recordChatFact(sessionId, fact); },
+        logger: { info: () => {}, warn: (...parts) => log(...parts) },
+      });
+      chatSessions.set(sessionId, handle);
+      if (handle.sessionId) {
+        db.run(
+          "UPDATE chat_sessions SET acp_session_id = ?, updated_at = ? WHERE id = ?",
+          [handle.sessionId, new Date().toISOString(), sessionId],
+        );
+      }
+      return handle;
+    };
+
     const chatSessionList = () => {
       const rows = db.all(
         "SELECT id, workspace_id, instance, cwd, acp_session_id, title, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC LIMIT 50",
@@ -1066,23 +1099,8 @@ export async function startWorkerBridge({
           return;
         }
         try {
-          const instanceWorker = row.workspace_id != null && row.instance != null
-            ? resolveInstance({ workspace_id: row.workspace_id, instance: row.instance })
-            : null;
-          if (!instanceWorker) { json(res, 400, { ok: false, error: "unknown worker instance" }); return; }
-          const cwd = resolvePayloadCwd(row.cwd || instanceWorker.workspace);
-          const handle = await openChat({
-            worker: instanceWorker,
-            cwd,
-            resumeSessionId: row.acp_session_id || null,
-            onUpdate: (fact) => { recordChatFact(sessionId, fact); },
-            logger: { info: () => {}, warn: (...parts) => log(...parts) },
-          });
-          chatSessions.set(sessionId, handle);
-          if (handle.sessionId) {
-            db.run("UPDATE chat_sessions SET acp_session_id = ?, updated_at = ? WHERE id = ?", [handle.sessionId, new Date().toISOString(), sessionId]);
-          }
-          json(res, 200, { ok: true, sessionId, cwd, workspace_id: row.workspace_id, instance: row.instance, resumed: handle.resumed === true });
+          const handle = await reopenChatSession(sessionId);
+          json(res, 200, { ok: true, sessionId, cwd: handle.cwd || row.cwd || "", workspace_id: row.workspace_id, instance: row.instance, resumed: handle.resumed === true });
         } catch (err) {
           json(res, 500, { ok: false, error: (err && err.message) || String(err) });
         }
@@ -1092,6 +1110,15 @@ export async function startWorkerBridge({
       const promptMatch = route.match(/^\/sessions\/([^/]+)\/prompt$/);
       if (promptMatch && req.method === "POST") {
         const sessionId = decodeURIComponent(promptMatch[1]);
+        if (!chatSessions.has(sessionId)) {
+          try {
+            const reopened = await reopenChatSession(sessionId);
+            if (!reopened) { json(res, 404, { ok: false, error: "chat session not found" }); return; }
+          } catch (err) {
+            json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+            return;
+          }
+        }
         const handle = chatSessions.get(sessionId);
         if (!handle) { json(res, 404, { ok: false, error: "chat session not found" }); return; }
         readBody(req, () => json(res, 413, { ok: false, error: "body too large" })).then(async (body) => {

@@ -39,4 +39,4 @@ Web 控制台继续使用 `/messages` 文本视图。手机端的实时输出、
 - 历史回看按事件重建回合：`user` 开一轮，`text` / `reasoning` 按序归并，工具调用按 `toolCallId` 合并状态，`turn_end` 收尾；渲染形状与实时一致。一轮内文本与工具调用保持事件流 `seq` 的先后顺序，工具调用不堆到回答末尾。
 - 工具调用行默认显示预览（名称、状态、参数/结果前缀）；用户点开时才调用 `payload` 端点拉正文。
 - 实时期间记住最后收到的 `seq`；断线重连后以 `since=seq` 取回缺失事件，再继续接收实时帧。
-- 会话恢复（`POST /sessions/:id/resume`）只负责重新拉起 ACP 会话；历史内容不依赖 ACP 的历史能力。
+- 查看历史只需读取事件流，不拉起 ACP 会话；发送输入（`POST /sessions/:id/prompt`）时若内存无活跃句柄，服务按存储的 `acp_session_id` 惰性恢复会话；`POST /sessions/:id/resume` 仍可显式恢复。历史内容不依赖 ACP 的历史能力。
