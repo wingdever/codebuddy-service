@@ -366,6 +366,7 @@ export async function startWorkerBridge({
 
   try {
     const historyPath = historyFile || defaultHistoryFile(id);
+    const payloadDir = path.join(path.dirname(historyPath), "chat-payloads");
     fs.mkdirSync(path.dirname(historyPath), { recursive: true });
     db = await createSqlite({ file: historyPath });
     db.run(
@@ -400,6 +401,17 @@ export async function startWorkerBridge({
         role text NOT NULL,
         content text NOT NULL,
         created_at text NOT NULL
+      )`,
+    );
+    db.run(
+      `CREATE TABLE IF NOT EXISTS chat_events (
+        session_id text NOT NULL,
+        seq integer NOT NULL,
+        turn integer NOT NULL,
+        kind text NOT NULL,
+        payload text NOT NULL,
+        created_at text NOT NULL,
+        PRIMARY KEY (session_id, seq)
       )`,
     );
 
@@ -455,6 +467,117 @@ export async function startWorkerBridge({
       db.run("INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (?, ?, ?, ?)",
         [sessionId, role, String(content || ""), nowIso]);
       db.run("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", [nowIso, sessionId]);
+    };
+
+    const CHAT_PREVIEW_CHARS = 160;
+    const chatEventMeta = new Map(); // sessionId -> { nextSeq, turn, toolNames }
+
+    const chatPayloadText = (value) => {
+      if (value === undefined || value === null) return null;
+      let text;
+      if (typeof value === "string") text = value;
+      else {
+        try { text = JSON.stringify(value, null, 2); } catch (_) { text = String(value); }
+      }
+      return text && text.length ? text : null;
+    };
+
+    const chatPayloadSummary = (text) => {
+      if (!text) return null;
+      const compact = text.replace(/\s+/g, " ").trim();
+      const preview = compact.length > CHAT_PREVIEW_CHARS
+        ? compact.slice(0, CHAT_PREVIEW_CHARS) + "…"
+        : compact;
+      return { preview, size: Buffer.byteLength(text) };
+    };
+
+    const chatEventState = (sessionId) => {
+      let meta = chatEventMeta.get(sessionId);
+      if (!meta) {
+        const row = (db.all(
+          "SELECT COALESCE(MAX(seq), 0) AS max_seq, COALESCE(MAX(turn), 0) AS max_turn FROM chat_events WHERE session_id = ?",
+          [sessionId],
+        ) || [])[0] || {};
+        meta = {
+          nextSeq: Number(row.max_seq || 0) + 1,
+          turn: Number(row.max_turn || 0),
+          toolNames: new Map(),
+        };
+        chatEventMeta.set(sessionId, meta);
+      }
+      return meta;
+    };
+
+    const chatPayloadPath = (sessionId, seq) => path.join(payloadDir, String(sessionId), `${seq}.json`);
+
+    const appendChatEvent = (sessionId, kind, fields, { publishFrame = true } = {}) => {
+      const meta = chatEventState(sessionId);
+      const seq = meta.nextSeq++;
+      const turn = Math.max(1, meta.turn);
+      const event = { seq, turn, kind, ...fields };
+      const nowIso = new Date().toISOString();
+      db.run(
+        "INSERT INTO chat_events (session_id, seq, turn, kind, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [sessionId, seq, turn, kind, JSON.stringify(event), nowIso],
+      );
+      db.run("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", [nowIso, sessionId]);
+      if (publishFrame) publish({ type: "chat", sessionId, update: event });
+      return event;
+    };
+
+    const writeChatToolPayload = (sessionId, seq, inputText, resultText) => {
+      const payload = {};
+      if (inputText != null) payload.input = inputText;
+      if (resultText != null) payload.result = resultText;
+      if (!Object.keys(payload).length) return false;
+      const file = chatPayloadPath(sessionId, seq);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(payload), "utf8");
+      return true;
+    };
+
+    const recordChatFact = (sessionId, fact) => {
+      if (!fact) return null;
+      const meta = chatEventState(sessionId);
+      if (fact.kind === "text" || fact.kind === "reasoning") {
+        const text = String(fact.text || "");
+        if (!text) return null;
+        return appendChatEvent(sessionId, fact.kind, { text });
+      }
+      if (fact.kind === "tool_call") {
+        const toolCallId = String(fact.toolCallId || "");
+        let name = String(fact.name || "");
+        if (!name && toolCallId) name = meta.toolNames.get(toolCallId) || "";
+        if (name && toolCallId) meta.toolNames.set(toolCallId, name);
+        const inputText = chatPayloadText(fact.input);
+        const resultText = chatPayloadText(fact.result);
+        writeChatToolPayload(sessionId, meta.nextSeq, inputText, resultText);
+        return appendChatEvent(sessionId, "tool_call", {
+          toolCallId,
+          name,
+          status: String(fact.status || "in_progress"),
+          input: chatPayloadSummary(inputText),
+          result: chatPayloadSummary(resultText),
+        });
+      }
+      return null;
+    };
+
+    const beginChatTurn = (sessionId, text) => {
+      const meta = chatEventState(sessionId);
+      meta.turn += 1;
+      return appendChatEvent(sessionId, "user", { text: String(text || "") });
+    };
+
+    const finishChatTurn = (sessionId, stopReason, extra = {}) => {
+      const event = appendChatEvent(
+        sessionId,
+        "turn_end",
+        { stopReason: String(stopReason || "completed"), ...extra },
+        { publishFrame: false },
+      );
+      publish({ type: "chat_end", sessionId, seq: event.seq, turn: event.turn, stopReason: event.stopReason });
+      return event;
     };
 
     const chatSessionList = () => {
@@ -828,7 +951,7 @@ export async function startWorkerBridge({
               worker: instanceWorker,
               cwd,
               onUpdate: (fact) => {
-                publish({ type: "chat", sessionId, update: fact });
+                recordChatFact(sessionId, fact);
               },
               logger: { info: () => {}, warn: (...parts) => log(...parts) },
             });
@@ -872,6 +995,44 @@ export async function startWorkerBridge({
         return;
       }
 
+      const eventsMatch = route.match(/^\/sessions\/([^/]+)\/events$/);
+      if (eventsMatch && req.method === "GET") {
+        const sessionId = decodeURIComponent(eventsMatch[1]);
+        const rawSince = url.searchParams.get("since");
+        const since = rawSince == null ? -1 : (Number.isFinite(Number(rawSince)) ? Math.floor(Number(rawSince)) : -1);
+        const rows = db.all(
+          "SELECT payload FROM chat_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+          [sessionId, since],
+        );
+        const events = [];
+        for (const row of rows) {
+          try { events.push(JSON.parse(row.payload)); } catch (_) { /* skip broken row */ }
+        }
+        json(res, 200, events);
+        return;
+      }
+
+      const chatPayloadMatch = route.match(/^\/sessions\/([^/]+)\/events\/(\d+)\/payload$/);
+      if (chatPayloadMatch && req.method === "GET") {
+        const sessionId = decodeURIComponent(chatPayloadMatch[1]);
+        const seq = Number(chatPayloadMatch[2]);
+        const rows = db.all(
+          "SELECT seq FROM chat_events WHERE session_id = ? AND seq = ?",
+          [sessionId, seq],
+        );
+        const file = chatPayloadPath(sessionId, seq);
+        if (!rows.length || !fs.existsSync(file)) {
+          json(res, 404, { ok: false, error: "payload not found" });
+          return;
+        }
+        try {
+          json(res, 200, JSON.parse(fs.readFileSync(file, "utf8")));
+        } catch (err) {
+          json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+        }
+        return;
+      }
+
       const chatCancelMatch = route.match(/^\/sessions\/([^/]+)\/cancel$/);
       if (chatCancelMatch && req.method === "POST") {
         const sessionId = decodeURIComponent(chatCancelMatch[1]);
@@ -904,7 +1065,7 @@ export async function startWorkerBridge({
             worker: instanceWorker,
             cwd,
             resumeSessionId: row.acp_session_id || null,
-            onUpdate: (fact) => { publish({ type: "chat", sessionId, update: fact }); },
+            onUpdate: (fact) => { recordChatFact(sessionId, fact); },
             logger: { info: () => {}, warn: (...parts) => log(...parts) },
           });
           chatSessions.set(sessionId, handle);
@@ -932,6 +1093,7 @@ export async function startWorkerBridge({
           try {
             const userText = String(payload.text || "");
             recordChatMessage(sessionId, "user", userText);
+            beginChatTurn(sessionId, userText);
             const existing = db.all("SELECT title FROM chat_sessions WHERE id = ?", [sessionId]);
             if (existing.length && !existing[0].title) {
               const title = userText.replace(/\s+/g, " ").trim().slice(0, 60);
@@ -939,14 +1101,16 @@ export async function startWorkerBridge({
             }
             const answer = await handle.prompt(userText, { signal: controller.signal });
             recordChatMessage(sessionId, "assistant", answer.text || "");
-            publish({ type: "chat_end", sessionId, stopReason: answer.stopReason });
+            finishChatTurn(sessionId, answer.stopReason || "completed");
             json(res, 200, { ok: true, stopReason: answer.stopReason, text: answer.text || "" });
           } catch (err) {
             if (controller.signal.aborted) {
-              publish({ type: "chat_end", sessionId, stopReason: "cancelled" });
+              finishChatTurn(sessionId, "cancelled");
               json(res, 200, { ok: true, stopReason: "cancelled", text: "", stopped: true });
             } else {
-              json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+              const message = (err && err.message) || String(err);
+              finishChatTurn(sessionId, "error", { error: message });
+              json(res, 500, { ok: false, error: message });
             }
           } finally {
             if (chatPromptAborts.get(sessionId) === controller) chatPromptAborts.delete(sessionId);
@@ -978,7 +1142,10 @@ export async function startWorkerBridge({
             if (controller) controller.abort();
             if (forget) {
               db.run("DELETE FROM chat_messages WHERE session_id = ?", [sessionId]);
+              db.run("DELETE FROM chat_events WHERE session_id = ?", [sessionId]);
               db.run("DELETE FROM chat_sessions WHERE id = ?", [sessionId]);
+              chatEventMeta.delete(sessionId);
+              try { fs.rmSync(path.join(payloadDir, sessionId), { recursive: true, force: true }); } catch (_) { /* ignore */ }
             }
             json(res, 200, { ok: true, closed: Boolean(handle), forgotten: forget });
           });

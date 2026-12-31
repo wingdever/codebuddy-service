@@ -9,13 +9,33 @@ function fakeDb() {
   const rows = [];
   const chats = new Map();
   const messages = [];
+  const events = [];
   let seq = 0;
   return {
     rows,
     chats,
     messages,
+    events,
     run(sql, params = []) {
       if (/CREATE TABLE|ALTER TABLE/.test(sql)) return { changes: 0 };
+      if (/INSERT INTO chat_events/.test(sql)) {
+        const [sessionId, eventSeq, turn, kind, payload, createdAt] = params;
+        events.push({ session_id: sessionId, seq: eventSeq, turn, kind, payload, created_at: createdAt });
+        return { changes: 1 };
+      }
+      if (/DELETE FROM chat_events/.test(sql)) {
+        const before = events.length;
+        for (let i = events.length - 1; i >= 0; i--) if (events[i].session_id === params[0]) events.splice(i, 1);
+        return { changes: before - events.length };
+      }
+      if (/DELETE FROM chat_messages/.test(sql)) {
+        const before = messages.length;
+        for (let i = messages.length - 1; i >= 0; i--) if (messages[i].session_id === params[0]) messages.splice(i, 1);
+        return { changes: before - messages.length };
+      }
+      if (/DELETE FROM chat_sessions/.test(sql)) {
+        return { changes: chats.delete(params[0]) ? 1 : 0 };
+      }
       if (/INSERT INTO chat_sessions/.test(sql)) {
         const [id, workspaceId, instance, cwd, acpSessionId, title, createdAt, updatedAt] = params;
         chats.set(id, {
@@ -79,6 +99,22 @@ function fakeDb() {
       }
       if (/SELECT role, content, created_at FROM chat_messages WHERE session_id = \?/.test(sql)) {
         return messages.filter((m) => m.session_id === params[0]);
+      }
+      if (/SELECT COALESCE\(MAX\(seq\), 0\) AS max_seq, COALESCE\(MAX\(turn\), 0\) AS max_turn FROM chat_events/.test(sql)) {
+        const own = events.filter((e) => e.session_id === params[0]);
+        return [{
+          max_seq: own.reduce((max, e) => Math.max(max, e.seq), 0),
+          max_turn: own.reduce((max, e) => Math.max(max, e.turn), 0),
+        }];
+      }
+      if (/SELECT payload FROM chat_events WHERE session_id = \? AND seq > \? ORDER BY seq ASC/.test(sql)) {
+        return events
+          .filter((e) => e.session_id === params[0] && e.seq > params[1])
+          .sort((a, b) => a.seq - b.seq)
+          .map((e) => ({ payload: e.payload }));
+      }
+      if (/SELECT seq FROM chat_events WHERE session_id = \? AND seq = \?/.test(sql)) {
+        return events.filter((e) => e.session_id === params[0] && e.seq === params[1]).map((e) => ({ seq: e.seq }));
       }
       const since = Number(params[0] || 0);
       return rows.filter((row) => row.seq > since);
@@ -369,11 +405,13 @@ test("worker bridge keeps a chat session and streams chat frames", async () => {
     assert.equal(sent.status, 200);
     assert.deepEqual(prompts, ["ping"]);
 
-    const frames = await readFrames(stream, 4);
-    assert.deepEqual(frames.map((frame) => frame.type), ["snapshot", "chat", "chat", "chat_end"]);
+    const frames = await readFrames(stream, 5);
+    assert.deepEqual(frames.map((frame) => frame.type), ["snapshot", "chat", "chat", "chat", "chat_end"]);
     assert.equal(frames[1].update.text, "hello");
-    assert.equal(frames[2].update.text, "pong");
-    assert.equal(frames[3].stopReason, "end_turn");
+    assert.equal(frames[2].update.kind, "user");
+    assert.equal(frames[2].update.text, "ping");
+    assert.equal(frames[3].update.text, "pong");
+    assert.equal(frames[4].stopReason, "end_turn");
 
     const closed = await fetch(`${bridge.url}/sessions/${sessionId}`, { method: "DELETE", headers });
     assert.equal(closed.status, 200);
@@ -596,6 +634,113 @@ test("chat sessions are listed with persisted messages and can be resumed", asyn
     })).json();
     assert.equal(resumed.resumed, true);
     assert.equal(seenResume.at(-1), "acp-chat-1");
+  } finally {
+    await bridge.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("chat events keep order, tool payloads, cancelled turns and forget cleanup", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codebuddy-service-events-"));
+  const configFile = path.join(dir, "codebuddy.json");
+  fs.writeFileSync(configFile, JSON.stringify({ host: "127.0.0.1", port: 0, instances: [] }));
+  const db = fakeDb();
+  const worker = { id: "codebuddy", command: "codebuddy", args: [] };
+  const openWorkerSession = fakeWorkerSessions(() => ({})).openWorkerSession;
+  const openChatSession = async ({ cwd, onUpdate }) => ({
+    sessionId: "acp-chat-1",
+    cwd,
+    resumed: false,
+    prompt: (text, { signal } = {}) => {
+      if (text === "cancelled") {
+        onUpdate?.({ kind: "text", text: "part" });
+        return new Promise((resolve) => {
+          const done = () => resolve({ stopReason: "cancelled", text: "part" });
+          if (signal?.aborted) done();
+          else signal?.addEventListener("abort", done, { once: true });
+        });
+      }
+      onUpdate?.({ kind: "reasoning", text: "plan" });
+      onUpdate?.({ kind: "text", text: "checking" });
+      onUpdate?.({ kind: "tool_call", toolCallId: "c1", name: "read", status: "pending", input: { path: "a.txt" }, result: null });
+      onUpdate?.({ kind: "tool_call", toolCallId: "c1", name: "", status: "completed", input: null, result: "hello\nworld" });
+      onUpdate?.({ kind: "text", text: "done" });
+      return { stopReason: "end_turn", text: "checkingdone" };
+    },
+    close: async () => {},
+  });
+  const bridge = await startWorkerBridge({
+    instanceId: "codebuddy-events",
+    worker,
+    token: "bridge-token",
+    configFile,
+    historyFile: path.join(dir, "history.db"),
+    deps: { ...bridgeDeps(db, openWorkerSession, openChatSession) },
+  });
+  try {
+    await fetch(`${bridge.url}/instances`, {
+      method: "POST", headers, body: JSON.stringify({ workspace_id: 1, workspace: dir, name: "work #1" }),
+    });
+    const opened = await (await fetch(`${bridge.url}/sessions`, {
+      method: "POST", headers, body: JSON.stringify({ workspace_id: 1, instance: 1 }),
+    })).json();
+    const sid = encodeURIComponent(opened.sessionId);
+
+    const subRes = await fetch(`${bridge.url}/assignments/subscribe?since=0`, { headers });
+    const framesPromise = readFrames(subRes, 8);
+    const answer = await (await fetch(`${bridge.url}/sessions/${sid}/prompt`, {
+      method: "POST", headers, body: JSON.stringify({ text: "hello" }),
+    })).json();
+    assert.equal(answer.text, "checkingdone");
+    const frames = await framesPromise;
+    assert.deepEqual(
+      frames.map((f) => (f.type === "chat" ? `chat:${f.update.kind}:${f.update.seq}` : f.type)),
+      ["snapshot", "chat:user:1", "chat:reasoning:2", "chat:text:3", "chat:tool_call:4", "chat:tool_call:5", "chat:text:6", "chat_end"],
+    );
+    assert.equal(frames.at(-1).seq, 7);
+    assert.equal(frames.at(-1).stopReason, "end_turn");
+
+    let events = await (await fetch(`${bridge.url}/sessions/${sid}/events`, { headers })).json();
+    assert.deepEqual(events.map((e) => e.kind), ["user", "reasoning", "text", "tool_call", "tool_call", "text", "turn_end"]);
+    assert.deepEqual(events.map((e) => e.seq), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(events[3].name, "read");
+    assert.equal(events[3].input.preview, '{ "path": "a.txt" }');
+    assert.ok(events[3].input.size > 0);
+    assert.equal(events[3].result, null);
+    assert.equal(events[4].name, "read");
+    assert.equal(events[4].result.preview, "hello world");
+    assert.equal(events[6].stopReason, "end_turn");
+    assert.equal(JSON.stringify(events).includes('"path":"a.txt"'), false);
+
+    const inputPayload = await (await fetch(`${bridge.url}/sessions/${sid}/events/4/payload`, { headers })).json();
+    assert.deepEqual(inputPayload, { input: '{\n  "path": "a.txt"\n}' });
+    const resultPayload = await (await fetch(`${bridge.url}/sessions/${sid}/events/5/payload`, { headers })).json();
+    assert.deepEqual(resultPayload, { result: "hello\nworld" });
+    const missingPayload = await fetch(`${bridge.url}/sessions/${sid}/events/6/payload`, { headers });
+    assert.equal(missingPayload.status, 404);
+
+    const tail = await (await fetch(`${bridge.url}/sessions/${sid}/events?since=4`, { headers })).json();
+    assert.deepEqual(tail.map((e) => e.seq), [5, 6, 7]);
+
+    const cancelledPromise = fetch(`${bridge.url}/sessions/${sid}/prompt`, {
+      method: "POST", headers, body: JSON.stringify({ text: "cancelled" }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await fetch(`${bridge.url}/sessions/${sid}/cancel`, { method: "POST", headers });
+    const cancelled = await (await cancelledPromise).json();
+    assert.equal(cancelled.stopReason, "cancelled");
+    assert.equal(cancelled.text, "part");
+    const afterCancel = await (await fetch(`${bridge.url}/sessions/${sid}/events?since=7`, { headers })).json();
+    assert.deepEqual(afterCancel.map((e) => [e.kind, e.seq]), [["user", 8], ["text", 9], ["turn_end", 10]]);
+    assert.equal(afterCancel.at(-1).stopReason, "cancelled");
+
+    await fetch(`${bridge.url}/sessions/${sid}?forget=1`, { method: "DELETE", headers });
+    events = await (await fetch(`${bridge.url}/sessions/${sid}/events`, { headers })).json();
+    assert.deepEqual(events, []);
+    const forgotten = await fetch(`${bridge.url}/sessions/${sid}/events/4/payload`, { headers });
+    assert.equal(forgotten.status, 404);
   } finally {
     await bridge.stop();
     fs.rmSync(dir, { recursive: true, force: true });
