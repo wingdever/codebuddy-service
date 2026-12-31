@@ -1,0 +1,73 @@
+# codebuddy-service
+
+CodeBuddy 在服务器 / 桌面宿主上的独立执行服务：独占 CodeBuddy CLI 的登录态与凭据、worker 实例配置、ACP 会话和报告历史，对外只暴露 HTTP/SSE。`agent` core 的路由层是它的消费者，只持有治理事实（Task / Assignment / Report、`router_holder`、治理会话）。
+
+## 职责
+
+- CodeBuddy CLI 的安装、版本与 OAuth 登录态（`status` 查看登录与 CLI 状态）
+- worker 实例：每个实例绑定一个工作区目录，可覆盖 args/env，实例序号在 `workspace_id` 内递增，id 形如 `codebuddy:<workspace_id>:<instance>`
+- ACP 会话：同一 `sessionKey` 复用同一个 CodeBuddy 会话，支持 resume；直接对话的 chat 会话按需开关
+- 报告历史（`data/reports-codebuddy.db`，SQLite WAL）与 SSE 重放
+- 进程单实例锁（`data/run-codebuddy.lock`）与 bearer token（`data/service-token`，0600）
+- systemd user unit 模板（`deploy/codebuddy-service.service.tpl`）
+
+## 不负责
+
+- Task / Assignment / Report 治理、`router_holder`、治理会话回灌：留在 `agent`
+- 决定派哪个实例、何时取消 Task：由 `agent` 的 RouterRuntime 调用本服务的 HTTP 面
+- 沙箱：worker 以 CodeBuddy 自身的权限模式运行，权限边界由 CodeBuddy 侧配置决定
+
+## 配置
+
+`codebuddy.json` 位于仓库根（不随 git 提交；从 `codebuddy.example.json` 复制）：
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 18870,
+  "worker": {
+    "name": "CodeBuddy",
+    "description": "External CodeBuddy agent over ACP with full host permissions",
+    "command": "codebuddy",
+    "args": ["--acp", "--permission-mode", "bypassPermissions"],
+    "env": {}
+  },
+  "instances": []
+}
+```
+
+可用 `CODEBUDDY_SERVICE_CONFIG` 指向别的配置文件，`CODEBUDDY_SERVICE_TOKEN` 覆盖 bearer token。
+
+## CLI
+
+```bash
+node src/cli.js serve [--host 127.0.0.1] [--port 18870] [--config codebuddy.json] [--quiet]
+node src/cli.js instances [--config codebuddy.json]
+node src/cli.js status [--config codebuddy.json]
+```
+
+`serve` 启动常驻服务（systemd unit 的入口）；`instances` 列出当前实例；`status` 显示配置、token、CodeBuddy CLI 版本与登录态。
+
+## HTTP / SSE
+
+除 `/health` 外均需 `Authorization: Bearer <data/service-token>`。
+
+| 路由 | 作用 |
+|---|---|
+| `GET /health` | 存活与运行中会话数，公开 |
+| `GET /instances` | 列出 worker 实例 |
+| `POST /instances` | 新建实例：`{ workspace_id, workspace, name?, description? }`，序号在 `workspace_id` 内递增 |
+| `POST /assignments` | 派工：`{ assignmentId, prompt, cwd?, workspace_id?, instance?, sessionKey?, resumeSessionId? }` |
+| `GET /assignments/subscribe?since=<seq>` | SSE 订阅 `report` / `progress` / `chat` / `chat_end` 帧，支持报告重放 |
+| `POST /assignments/:id/cancel` | 取消在跑 Assignment |
+| `DELETE /task-sessions/:sessionKey` | 关闭并移除某个 Task 会话 |
+| `POST /sessions` | 打开直接对话（`{ cwd?, workspace_id?, instance? }`） |
+| `POST /sessions/:id/prompt` | 对话发一轮输入 |
+| `DELETE /sessions/:id` | 关闭直接对话 |
+
+agent 侧通过同级仓库 `../codebuddy-service` 的 `codebuddy.json` 与 `data/service-token` 发现服务，可用 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 覆盖。
+
+## 部署与测试
+
+- 服务器部署（安装 CLI、SSH 隧道登录、unit 安装、验证）：[`docs/ops.md`](docs/ops.md)
+- 测试：`npm test`

@@ -1,0 +1,12 @@
+{
+  "host": "127.0.0.1",
+  "port": 18870,
+  "worker": {
+    "name": "CodeBuddy",
+    "description": "External CodeBuddy agent over ACP with full host permissions",
+    "command": "codebuddy",
+    "args": ["--acp", "--permission-mode", "bypassPermissions"],
+    "env": {}
+  },
+  "instances": []
+}

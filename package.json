@@ -1,0 +1,18 @@
+{
+  "name": "codebuddy-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CodeBuddy worker service: CLI login/credential management, ACP sessions, worker instances and an HTTP/SSE surface for the agent core router.",
+  "main": "src/cli.js",
+  "scripts": {
+    "start": "node src/cli.js serve",
+    "instances": "node src/cli.js instances",
+    "status": "node src/cli.js status",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "1.4.0",
+    "better-sqlite3": "^13.2.0"
+  }
+}

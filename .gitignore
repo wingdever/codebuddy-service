@@ -1,0 +1,5 @@
+node_modules/
+data/
+log/
+codebuddy.json
+*.tmp-*
