@@ -120,11 +120,19 @@ async function proxySysmgr(req, res, route, search) {
     body = await readBody(req, () => json(res, 413, { ok: false, error: "body too large" }));
     if (body === null || res.writableEnded) return;
   }
+  // sysmgr 启用 Web 令牌鉴权时，代理侧带上本机令牌（与 sysmgr 同用户可读）
+  let sysmgrToken = String(process.env.SYSMGR_TOKEN || "").trim();
+  if (!sysmgrToken) {
+    const tokenFile = process.env.SYSMGR_AUTH_TOKEN_FILE
+      || path.join(os.homedir(), ".local", "share", "sysmgr", "web-token");
+    try { sysmgrToken = fs.readFileSync(tokenFile, "utf8").trim(); } catch (_) { sysmgrToken = ""; }
+  }
   try {
     const upstream = await fetch(`${SYSMGR_URL}/api${rest}${search || ""}`, {
       method,
       headers: {
         accept: "application/json",
+        ...(sysmgrToken ? { authorization: `Bearer ${sysmgrToken}` } : {}),
         ...(method === "POST" ? { "content-type": "application/json" } : {}),
       },
       body: method === "POST" ? body || "{}" : undefined,
