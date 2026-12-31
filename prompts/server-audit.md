@@ -17,9 +17,12 @@
 ```bash
 node /home/agent/Projects/sysmgr/src/cli.ts facts security
 node /home/agent/Projects/sysmgr/src/cli.ts facts network
+node /home/agent/Projects/sysmgr/src/cli.ts candidates
 node /home/agent/Projects/sysmgr/src/cli.ts proposals actions
 node /home/agent/Projects/sysmgr/src/cli.ts proposals list
 ```
+
+- **候选**：`candidates` 给出由事实算出的确定性候选（未放行公网监听、凭据权限、明文环境变量 unit、sshd 弱配置、安全更新、失败单元）。把候选当作线索而不是结论：核对事实、归因、定优先级。
 
 - **事实优先**：审查先以 `facts security` 与 `facts network` 的结果为依据；事实没有覆盖的项目才用只读 Bash 补充，并在报告里注明来源。
 - **提议**：修复建议中凡属于 `proposals actions` 清单里 `tier = approval` 的动作，用下面的命令提交一条提议（只提交，不决定、不执行）：
