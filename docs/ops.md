@@ -15,6 +15,31 @@
 
 - 服务只监听 `127.0.0.1:18870`，不对外放行。
 
+## 代码同步与发布
+
+服务器上的 `agent` 与 `codebuddy-service` 都是 Gitee 仓库的 git 克隆（`origin` = `git@gitee.com:wingdever/<repo>.git`，SSH 公钥为 `agent` 用户的 `~/.ssh/id_ed25519_gitee`）。发布流程是「桌面改 → 测试 → commit/push → 服务器 pull → 重启」：
+
+```bash
+# 桌面端
+cd ~/Projects/agent && pnpm test && git add -A && git commit -m "..." && git push
+cd ~/Projects/codebuddy-service && npm test && git add -A && git commit -m "..." && git push
+
+# 服务器端（agent 用户）
+git -C /home/agent/Projects/agent pull --ff-only
+git -C /home/agent/Projects/codebuddy-service pull --ff-only
+systemctl --user restart agent-host.service codebuddy-service.service
+```
+
+也可以直接用发布脚本一次完成「本地 commit → push → 服务器 pull → 按需安装依赖 → 重启受影响的服务 → 健康检查」：
+
+```bash
+bash ~/Projects/codebuddy-service/scripts/release.sh "feat: xxx"   # 省略消息则用默认提交信息
+```
+
+本地两个仓库有未提交改动时脚本会 `git add -A && git commit` 后再 push（要求都在 `main`；落后 `origin/main` 会先 `pull --rebase`）；服务器侧有未提交改动会拒绝，不会覆盖服务器文件。
+
+运行时文件不进 git、pull 不会覆盖：`codebuddy-service` 的 `codebuddy.json`、`data/`、`log/`、`node_modules/`；`agent` 的 `user/`、`data/`、`log/`、`node_modules/`。依赖变化时在服务器上执行对应仓库的 `npm install`（或 `pnpm install`）；kb-tree 的同步走单独的 `kb-tree-sync.timer`。
+
 ## 安装依赖
 
 ```bash
