@@ -48,15 +48,31 @@ node src/cli.js status [--config codebuddy.json]
 
 `serve` 启动常驻服务（systemd unit 的入口）；`instances` 列出当前实例；`status` 显示配置、token、CodeBuddy CLI 版本与登录态。
 
+## Web 控制台
+
+服务自带一个零依赖的控制台（`web/`）：`GET /` 返回页面，用 `data/service-token` 经 `POST /api/login` 登录（`codebuddy_session` 签名 cookie，HttpOnly、SameSite=Strict，7 天）。页面包含：
+
+- 服务状态：在线、CodeBuddy CLI 版本、登录态（凭据文件是否存在）、实例/运行中/会话数
+- 实例：列表、新建（workspace_id + 工作区路径）、删除（有运行中会话时拒绝）
+- 直接对话：选实例开 chat、流式显示文本/推理/工具调用、关闭对话
+- 派工：选实例派一条 Assignment，实时看进度与 Report
+- 报告历史：`GET /api/reports` 的最近 100 条
+
 ## HTTP / SSE
 
-除 `/health` 外均需 `Authorization: Bearer <data/service-token>`。
+除 `/health`、静态页面、`/api/login`、`/api/auth`、`/api/logout` 外均需 `Authorization: Bearer <data/service-token>` 或登录 cookie；带 cookie 的写请求校验同源 `Origin`。
 
 | 路由 | 作用 |
 |---|---|
 | `GET /health` | 存活与运行中会话数，公开 |
+| `GET /api/auth` | 是否已登录（cookie 有效），公开 |
+| `POST /api/login` | `{ token }` 换取 `codebuddy_session` cookie，公开 |
+| `POST /api/logout` | 清除 cookie，公开 |
+| `GET /api/status` | 服务状态、CodeBuddy CLI 版本、登录态与计数 |
+| `GET /api/reports?limit=100` | 最近报告历史（按 seq 倒序） |
 | `GET /instances` | 列出 worker 实例 |
 | `POST /instances` | 新建实例：`{ workspace_id, workspace, name?, description? }`，序号在 `workspace_id` 内递增 |
+| `DELETE /instances/:workspace_id/:instance` | 删除实例；有运行中 Assignment 或会话时返回 409 |
 | `POST /assignments` | 派工：`{ assignmentId, prompt, cwd?, workspace_id?, instance?, sessionKey?, resumeSessionId? }` |
 | `GET /assignments/subscribe?since=<seq>` | SSE 订阅 `report` / `progress` / `chat` / `chat_end` 帧，支持报告重放 |
 | `POST /assignments/:id/cancel` | 取消在跑 Assignment |

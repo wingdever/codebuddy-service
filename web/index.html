@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CodeBuddy Service</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<section id="login-view" class="login-view hidden">
+  <form id="login-form" class="login-card">
+    <h1>CodeBuddy Service</h1>
+    <p class="muted">输入 <code>data/service-token</code> 中的访问令牌</p>
+    <input id="login-token" type="password" autocomplete="current-password" placeholder="访问令牌" required />
+    <button type="submit">登录</button>
+    <p id="login-error" class="error"></p>
+  </form>
+</section>
+
+<div id="app-view" class="app hidden">
+  <header class="topbar">
+    <div class="brand">CodeBuddy Service</div>
+    <div id="status-line" class="status-line"></div>
+    <button id="logout-btn" class="ghost" type="button">登出</button>
+  </header>
+
+  <div class="layout">
+    <aside class="panel instances-panel">
+      <h2>实例</h2>
+      <div id="instances-list" class="instances-list"></div>
+      <form id="instance-form" class="instance-form">
+        <h3>新建实例</h3>
+        <input id="instance-ws-id" type="number" min="1" step="1" placeholder="workspace_id" required />
+        <input id="instance-workspace" type="text" placeholder="/home/agent/work" required />
+        <input id="instance-name" type="text" placeholder="显示名（可选）" />
+        <button type="submit">新建</button>
+        <p id="instance-error" class="error"></p>
+      </form>
+    </aside>
+
+    <main class="main">
+      <nav class="tabs">
+        <button class="tab active" data-tab="chat" type="button">直接对话</button>
+        <button class="tab" data-tab="dispatch" type="button">派工</button>
+        <button class="tab" data-tab="reports" type="button">报告历史</button>
+      </nav>
+
+      <section id="tab-chat" class="tab-panel">
+        <div class="row">
+          <select id="chat-instance"></select>
+          <button id="chat-open-btn" type="button">打开对话</button>
+          <button id="chat-close-btn" class="ghost" type="button">关闭对话</button>
+        </div>
+        <div id="chat-log" class="log"></div>
+        <form id="chat-form" class="composer">
+          <textarea id="chat-input" rows="2" placeholder="给 CodeBuddy 发消息…"></textarea>
+          <button id="chat-send-btn" type="submit">发送</button>
+        </form>
+        <p id="chat-error" class="error"></p>
+      </section>
+
+      <section id="tab-dispatch" class="tab-panel hidden">
+        <div class="row">
+          <select id="dispatch-instance"></select>
+        </div>
+        <textarea id="dispatch-prompt" rows="4" placeholder="自足的任务描述（一次 Assignment，不保留会话）"></textarea>
+        <div class="row">
+          <input id="dispatch-cwd" type="text" placeholder="工作目录（可选，默认实例工作区）" />
+          <button id="dispatch-btn" type="button">派工</button>
+        </div>
+        <p id="dispatch-error" class="error"></p>
+        <div id="dispatch-result" class="dispatch-result hidden">
+          <div id="dispatch-meta" class="muted"></div>
+          <div id="dispatch-progress" class="progress"></div>
+          <div id="dispatch-report" class="report"></div>
+        </div>
+      </section>
+
+      <section id="tab-reports" class="tab-panel hidden">
+        <div class="row">
+          <button id="reports-refresh" type="button">刷新</button>
+        </div>
+        <div id="reports-list" class="reports-list"></div>
+      </section>
+    </main>
+  </div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

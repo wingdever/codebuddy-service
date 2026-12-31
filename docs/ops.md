@@ -111,6 +111,31 @@ curl -s -H "Authorization: Bearer $(cat data/service-token)" http://127.0.0.1:18
 
 从 `agent` 仓库内的旧版集成迁移时，停用并删除旧的 `agent-bridge.service`（它属于 `agent` 仓库，已移除），改由本服务接管同一 `127.0.0.1:18870` 端点；`agent` 侧无需配置端口，按同级目录自动发现。
 
+## Web 控制台与公网入口
+
+服务自带控制台（`GET /`），入口收敛到 nginx 上；控制台与 agent 的 Web UI 是两个不同服务、不同令牌，公网用不同端口区分。
+
+```nginx
+server {
+  listen 8443 ssl http2;
+  server_name 182.61.14.89;
+  ssl_certificate /etc/nginx/ssl/agent.crt;
+  ssl_certificate_key /etc/nginx/ssl/agent.key;
+  location / {
+    proxy_pass http://127.0.0.1:18870;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_read_timeout 1h;
+  }
+}
+```
+
+- 8443 → `127.0.0.1:18870`（codebuddy-service 控制台）：用 `data/service-token` 登录。
+- 8444 → `127.0.0.1:18765`（agent Web UI，路由治理页等）：用 `AGENT_AUTH_TOKEN` 登录，`AGENT_PUBLIC_ORIGIN=https://<host>:8444`。`AGENT_PUBLIC_ORIGIN` 用于 cookie 的 `Secure` 标记与同源校验，端口要与浏览器访问的地址一致。
+- 两个端口都要在云安全组放行；没有域名时用 IP 自签证书，浏览器需手动继续访问。
+
 ## agent 侧对接
 
 `agent` core 读取同级 `../codebuddy-service/codebuddy.json` 的 `host`/`port` 与 `data/service-token`，经 HTTP/SSE 拉实例、派工、订阅 Report。路由页只显示服务在线/离线状态，不提供启停按钮；启停由本服务的 systemd unit 负责。环境变量 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 可覆盖发现结果。

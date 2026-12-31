@@ -419,3 +419,71 @@ test("worker service owns instances over HTTP and resolves their workspace", asy
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("service console: static page, cookie login, status, reports and instance delete", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codebuddy-service-console-"));
+  const configFile = path.join(dir, "codebuddy.json");
+  fs.writeFileSync(configFile, JSON.stringify({ host: "127.0.0.1", port: 0, instances: [] }));
+  const db = fakeDb();
+  const bridge = await startWorkerBridge({
+    instanceId: "codebuddy",
+    worker: { id: "codebuddy", command: "codebuddy", args: [] },
+    token: "bridge-token",
+    configFile,
+    deps: bridgeDeps(db, fakeWorkerSessions(() => ({})).openWorkerSession),
+  });
+  try {
+    const page = await fetch(`${bridge.url}/`);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /CodeBuddy Service/);
+
+    const denied = await fetch(`${bridge.url}/api/status`);
+    assert.equal(denied.status, 401);
+
+    const badLogin = await fetch(`${bridge.url}/api/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "wrong" }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const login = await fetch(`${bridge.url}/api/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "bridge-token" }),
+    });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.get("set-cookie") || "";
+    assert.match(setCookie, /codebuddy_session=/);
+    assert.match(setCookie, /HttpOnly/);
+    const cookie = setCookie.split(";")[0];
+
+    const status = await (await fetch(`${bridge.url}/api/status`, { headers: { Cookie: cookie } })).json();
+    assert.equal(status.ok, true);
+    assert.equal(status.instances, 0);
+    assert.equal(typeof status.cliVersion, "string");
+    assert.equal(typeof status.login.present, "boolean");
+
+    const reports = await (await fetch(`${bridge.url}/api/reports`, { headers: { Cookie: cookie } })).json();
+    assert.deepEqual(reports, []);
+
+    const created = await fetch(`${bridge.url}/instances`, {
+      method: "POST",
+      headers: { ...headers, Cookie: cookie },
+      body: JSON.stringify({ workspace_id: 1, workspace: dir }),
+    });
+    assert.equal(created.status, 201);
+    const removed = await fetch(`${bridge.url}/instances/1/1`, { method: "DELETE", headers: { Cookie: cookie } });
+    assert.equal(removed.status, 200);
+    assert.equal((await removed.json()).id, "codebuddy:1:1");
+    assert.equal(JSON.parse(fs.readFileSync(configFile, "utf8")).instances.length, 0);
+
+    const auth = await (await fetch(`${bridge.url}/api/auth`, { headers: { Cookie: cookie } })).json();
+    assert.equal(auth.authenticated, true);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

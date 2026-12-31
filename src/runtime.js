@@ -10,15 +10,88 @@
 import http from "node:http";
 import path from "node:path";
 import fs from "node:fs";
-import { spawn } from "node:child_process";
+import os from "node:os";
+import { timingSafeEqual, createHmac } from "node:crypto";
+import { spawn, execFileSync } from "node:child_process";
 
 import { acquireLock as acquireServiceLock, releaseLock as releaseServiceLock } from "./lock.js";
 import { ensureToken as ensureServiceToken } from "./token.js";
 import { createSqliteAdapter } from "./sqlite.js";
-import { DATA_DIR, CONFIG_FILE } from "./paths.js";
+import { DATA_DIR, CONFIG_FILE, PROJECT_ROOT } from "./paths.js";
 import * as config from "./config.js";
 import { finalReport } from "./final-report.js";
 import { openAcpSession } from "./acp-session.js";
+
+const WEB_ROOT = path.join(PROJECT_ROOT, "web");
+const SESSION_COOKIE = "codebuddy_session";
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+const CONTENT_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
+
+function sameSecret(a, b) {
+  if (typeof a !== "string" || !b) return false;
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function parseCookies(header) {
+  const out = Object.create(null);
+  for (const part of String(header || "").split(";")) {
+    const index = part.indexOf("=");
+    if (index <= 0) continue;
+    const name = part.slice(0, index).trim();
+    try { out[name] = decodeURIComponent(part.slice(index + 1).trim()); } catch (_) { /* ignore */ }
+  }
+  return out;
+}
+
+function signPayload(payload, secret) {
+  return createHmac("sha256", secret).update(payload).digest("base64url");
+}
+
+function createSessionValue(secret) {
+  const exp = Date.now() + SESSION_MAX_AGE_SECONDS * 1000;
+  const payload = `v1.${exp}`;
+  return `${payload}.${signPayload(payload, secret)}`;
+}
+
+function verifySessionValue(value, secret) {
+  if (typeof value !== "string" || !secret) return false;
+  const parts = value.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const exp = Number(parts[1]);
+  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  return sameSecret(parts[2], signPayload(`v1.${parts[1]}`, secret));
+}
+
+function sessionCookie(value, maxAge = SESSION_MAX_AGE_SECONDS) {
+  return `${SESSION_COOKIE}=${encodeURIComponent(value)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
+}
+
+function resolveStaticFile(root, pathname) {
+  let decoded;
+  try { decoded = decodeURIComponent(pathname); } catch (_) { return null; }
+  if (decoded.includes("\0")) return null;
+  const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+  const base = path.resolve(root);
+  const target = path.resolve(base, relative);
+  if (target !== base && !target.startsWith(base + path.sep)) return null;
+  try {
+    const realBase = fs.realpathSync(base);
+    const realTarget = fs.realpathSync(target);
+    if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) return null;
+    return fs.statSync(realTarget).isFile() ? realTarget : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SESSION_IDLE_MS = 30 * 60 * 1000;
@@ -51,6 +124,22 @@ function writeFrame(res, frame) {
 
 function defaultHistoryFile(instanceId) {
   return path.join(DATA_DIR, `reports-${instanceId}.db`);
+}
+
+let cachedCliVersion = null;
+function codebuddyVersion() {
+  if (cachedCliVersion != null) return cachedCliVersion;
+  try {
+    cachedCliVersion = execFileSync("codebuddy", ["--version"], { encoding: "utf8", timeout: 8000 }).trim();
+  } catch (err) {
+    cachedCliVersion = `unavailable (${(err && err.message) || err})`;
+  }
+  return cachedCliVersion;
+}
+
+function loginState() {
+  const file = path.join(os.homedir(), ".local", "share", "CodeBuddyExtension", "Data", "Public", "auth", "Tencent-Cloud.coding-copilot.info");
+  return { present: fs.existsSync(file), file };
 }
 
 // Tell systemd the HTTP surface is live. Outside systemd there is no
@@ -140,6 +229,8 @@ export async function startWorkerBridge({
     || ((key) => config.findInstance(key, configFile));
   const createInstance = deps.createInstance
     || ((spec) => config.createInstance(spec, configFile));
+  const deleteInstance = deps.deleteInstance
+    || ((spec) => config.deleteInstance(spec, configFile));
   const listInstances = deps.listInstances
     || (() => config.listInstances(configFile));
   const sendReady = deps.notifyReady || notifyReady;
@@ -212,6 +303,7 @@ export async function startWorkerBridge({
       const entry = {
         key,
         cwd,
+        workerId: sessionWorker.id,
         handle,
         tail: Promise.resolve(),
         busy: 0,
@@ -391,14 +483,27 @@ export async function startWorkerBridge({
           active.delete(assignmentId);
           if (ephemeral && entry) await closeSession(entry);
         });
-      active.set(assignmentId, { controller, promise, sessionKey, ephemeral });
+      active.set(assignmentId, { controller, promise, sessionKey, ephemeral, workerId: instanceWorker.id });
       return { ok: true, accepted: true, assignmentId, sessionKey };
     };
 
     const authorized = (req) => {
       const header = String(req.headers.authorization || "");
       const bearer = header.startsWith("Bearer ") ? header.slice(7) : "";
-      return bearer === serviceToken;
+      if (bearer === serviceToken) return true;
+      const cookies = parseCookies(req.headers.cookie);
+      return verifySessionValue(cookies[SESSION_COOKIE], serviceToken);
+    };
+
+    const sameOrigin = (req) => {
+      const origin = req.headers.origin;
+      if (!origin) return true;
+      if (String(req.headers.authorization || "").startsWith("Bearer ")) return true;
+      try {
+        return new URL(origin).host === String(req.headers.host || "");
+      } catch (_) {
+        return false;
+      }
     };
 
     const reject = (res) => {
@@ -469,7 +574,82 @@ export async function startWorkerBridge({
         });
         return;
       }
+      if (route === "/api/auth" && req.method === "GET") {
+        const cookies = parseCookies(req.headers.cookie);
+        json(res, 200, { authenticated: verifySessionValue(cookies[SESSION_COOKIE], serviceToken) });
+        return;
+      }
+      if (route === "/api/login" && req.method === "POST") {
+        readBody(req, () => json(res, 413, { ok: false, error: "body too large" })).then(async (body) => {
+          let payload;
+          try { payload = JSON.parse(body || "{}"); } catch (_) { json(res, 400, { ok: false, error: "invalid json" }); return; }
+          if (!sameSecret(String(payload.token || ""), serviceToken)) {
+            json(res, 401, { ok: false, error: "invalid token" });
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie(createSessionValue(serviceToken)) });
+          res.end(JSON.stringify({ ok: true }));
+        });
+        return;
+      }
+      if (route === "/api/logout" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": sessionCookie("", 0) });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === "GET" && !route.startsWith("/api/") && route !== "/health") {
+        const file = resolveStaticFile(WEB_ROOT, route);
+        if (file) {
+          const ext = path.extname(file);
+          res.writeHead(200, {
+            "Content-Type": CONTENT_TYPES[ext] || "application/octet-stream",
+            "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=300",
+          });
+          fs.createReadStream(file).pipe(res);
+          return;
+        }
+      }
       if (!authorized(req)) { reject(res); return; }
+      if (!sameOrigin(req)) { json(res, 403, { ok: false, error: "origin not allowed" }); return; }
+      if (route === "/api/status" && req.method === "GET") {
+        const login = loginState();
+        json(res, 200, {
+          ok: true,
+          cliVersion: codebuddyVersion(),
+          login,
+          instances: listInstances().length,
+          running: active.size,
+          chatSessions: chatSessions.size,
+          sessions: sessions.size,
+        });
+        return;
+      }
+      if (route === "/api/reports" && req.method === "GET") {
+        const rawLimit = Number(url.searchParams.get("limit") || 100);
+        const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 100;
+        try {
+          const rows = db.all(
+            `SELECT seq, assignment_id, status, summary, acp_session_id, session_key,
+                    resumed, session_replaced, created_at
+             FROM worker_reports ORDER BY seq DESC LIMIT ?`,
+            [limit],
+          );
+          json(res, 200, rows.map((row) => ({
+            seq: row.seq,
+            assignmentId: row.assignment_id,
+            status: row.status,
+            summary: row.summary,
+            acpSessionId: row.acp_session_id || null,
+            sessionKey: row.session_key || null,
+            resumed: Boolean(row.resumed),
+            sessionReplaced: Boolean(row.session_replaced),
+            createdAt: row.created_at,
+          })));
+        } catch (err) {
+          json(res, 500, { ok: false, error: (err && err.message) || String(err) });
+        }
+        return;
+      }
       if (route === "/instances" && req.method === "GET") {
         try {
           json(res, 200, listInstances());
@@ -495,6 +675,22 @@ export async function startWorkerBridge({
             json(res, 400, { ok: false, error: (err && err.message) || String(err) });
           }
         });
+        return;
+      }
+      const instanceDelete = route.match(/^\/instances\/(\d+)\/(\d+)$/);
+      if (instanceDelete && req.method === "DELETE") {
+        const workspaceId = Number(instanceDelete[1]);
+        const instance = Number(instanceDelete[2]);
+        const workerId = `codebuddy:${workspaceId}:${instance}`;
+        const busyAssignment = [...active.values()].some((entry) => entry.workerId === workerId)
+          || [...sessions.values()].some((entry) => entry.workerId === workerId);
+        if (busyAssignment) { json(res, 409, { ok: false, error: "instance has a running session" }); return; }
+        try {
+          const removed = deleteInstance({ workspace_id: workspaceId, instance });
+          json(res, 200, removed);
+        } catch (err) {
+          json(res, 400, { ok: false, error: (err && err.message) || String(err) });
+        }
         return;
       }
       if (route === "/assignments" && req.method === "POST") {

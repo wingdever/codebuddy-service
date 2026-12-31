@@ -125,6 +125,18 @@ export function createInstance({ workspace_id, workspace, name = "", description
   return buildInstance(config, row);
 }
 
+export function deleteInstance({ workspace_id, instance } = {}, file = CONFIG_FILE) {
+  const ws = Number(workspace_id);
+  const n = Number(instance);
+  if (!Number.isSafeInteger(ws) || !Number.isSafeInteger(n)) throw new Error("workspace_id and instance must be integers");
+  const config = readConfig(file);
+  const index = config.instances.findIndex((row) => Number(row.workspace_id) === ws && Number(row.instance) === n);
+  if (index < 0) throw new Error("instance not found");
+  const [removed] = config.instances.splice(index, 1);
+  writeConfig(config, file);
+  return buildInstance(config, removed);
+}
+
 export default {
   readConfig,
   writeConfig,
@@ -132,4 +144,5 @@ export default {
   listInstances,
   findInstance,
   createInstance,
+  deleteInstance,
 };
