@@ -228,6 +228,8 @@ systemctl --user enable --now server-audit.timer
 
 手动立即审查：`systemctl --user start server-audit.service`（只派工，不等结果）；报告出现在 8443 控制台「报告历史」或 `GET /api/reports`。定时任务只负责派发，审查报告不会自动通知到手机，也不会自动执行修复。
 
+服务器上的 `sysmgr`（`/home/agent/Projects/sysmgr`，用户级 systemd 服务，只监听 `127.0.0.1:5180`，root 助手 `sysmgr-agent.socket` 负责只读取证与受控执行）提供结构化安全事实与提议接口。`server-audit` 用 `node /home/agent/Projects/sysmgr/src/cli.ts facts security|network` 取事实，对属于动作清单 `approval` 级的修复建议用 `sysmgr-ctl proposals submit` 提交提议（只提交与追加意见，不决定、不执行）；高危动作需用户设备对提议签名后由 sysmgr 助手验签执行。设计见 `sysmgr/docs/server-security.md`，签名规范见 `agent-specs/docs/v2/identity/approval.md`。
+
 ## 每日签到
 
 服务自身就能签到，无需桌面脚本：它读取本机 CodeBuddy CLI 的 OAuth 凭据并调用签到接口。
