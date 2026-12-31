@@ -98,6 +98,45 @@ const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_SESSION_IDLE_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_SESSIONS = 8;
 
+const SYSMGR_URL = (process.env.SYSMGR_URL || "http://127.0.0.1:5180").replace(/\/$/, "");
+const SYSMGR_METHODS = new Set(["GET", "POST", "DELETE"]);
+const SYSMGR_TIMEOUT_MS = 600_000;
+
+/** 把 /api/sysmgr/<rest> 转发到本机 sysmgr 的 /api/<rest>（调用方已通过本服务鉴权）。 */
+async function proxySysmgr(req, res, route, search) {
+  const method = (req.method || "GET").toUpperCase();
+  if (!SYSMGR_METHODS.has(method)) {
+    json(res, 405, { ok: false, error: "method not allowed" });
+    return;
+  }
+  const rest = route.slice("/api/sysmgr".length);
+  if (!rest.startsWith("/") || rest.includes("..")) {
+    json(res, 400, { ok: false, error: "bad sysmgr path" });
+    return;
+  }
+  let body;
+  if (method === "POST") {
+    body = await readBody(req, () => json(res, 413, { ok: false, error: "body too large" }));
+    if (body === null || res.writableEnded) return;
+  }
+  try {
+    const upstream = await fetch(`${SYSMGR_URL}/api${rest}${search || ""}`, {
+      method,
+      headers: {
+        accept: "application/json",
+        ...(method === "POST" ? { "content-type": "application/json" } : {}),
+      },
+      body: method === "POST" ? body || "{}" : undefined,
+      signal: AbortSignal.timeout(SYSMGR_TIMEOUT_MS),
+    });
+    const text = await upstream.text();
+    res.writeHead(upstream.status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(text);
+  } catch (err) {
+    json(res, 502, { ok: false, error: `sysmgr unavailable: ${(err && err.message) || err}` });
+  }
+}
+
 function readBody(req, onTooLarge) {
   return new Promise((resolve) => {
     let body = "";
@@ -830,6 +869,13 @@ export async function startWorkerBridge({
       }
       if (!authorized(req)) { reject(res); return; }
       if (!sameOrigin(req)) { json(res, 403, { ok: false, error: "origin not allowed" }); return; }
+
+      // 同机 sysmgr 的受控代理：复用本服务已有的登录态/bearer 鉴权，
+      // 让手机通过已连接的 CodeBuddy 通道查看提议与转交设备签名决定。
+      if (route.startsWith("/api/sysmgr/")) {
+        await proxySysmgr(req, res, route, url.search);
+        return;
+      }
       if (route === "/api/status" && req.method === "GET") {
         const login = loginState();
         json(res, 200, {
