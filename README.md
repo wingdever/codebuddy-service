@@ -83,6 +83,16 @@ node src/cli.js status [--config codebuddy.json]
 
 agent 侧通过同级仓库 `../codebuddy-service` 的 `codebuddy.json` 与 `data/service-token` 发现服务，可用 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 覆盖。
 
+## 与 kb-tree 结合（kb-answer 实例）
+
+`prompts/kb-answer.md` 把原 `agent` 的 kb-answer 角色与 kb-tree 写作规范合并成 CodeBuddy 可加载的提示词。服务器上的 kb-tree 工作区通过根目录 `CODEBUDDY.local.md` 的 `@import` 自动加载它；实例工作区指向 kb-tree 即可在控制台做远程学习问答与写回。
+
+`scripts/kb-sync.sh` 配合 `deploy/kb-tree-sync.service.tpl` / `kb-tree-sync.timer.tpl` 定时把服务器 kb-tree 的写回 commit、合并上游、重建索引并 push 回主库，详见 [`docs/ops.md`](docs/ops.md)。
+
+## 服务器只读审查
+
+`prompts/server-audit.md` 是只读安全审查提示词；`scripts/server-audit.js` 向 `server-audit` 实例派发一次审查 Assignment，结果进入服务的报告历史（控制台「报告历史」可看）。`deploy/server-audit.service.tpl` / `server-audit.timer.tpl` 默认每天 04:00 触发。详见 [`docs/ops.md`](docs/ops.md)。
+
 ## 部署与测试
 
 - 服务器部署（安装 CLI、SSH 隧道登录、unit 安装、验证）：[`docs/ops.md`](docs/ops.md)

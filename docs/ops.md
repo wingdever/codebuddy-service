@@ -136,6 +136,73 @@ server {
 - 8444 → `127.0.0.1:18765`（agent Web UI，路由治理页等）：用 `AGENT_AUTH_TOKEN` 登录，`AGENT_PUBLIC_ORIGIN=https://<host>:8444`。`AGENT_PUBLIC_ORIGIN` 用于 cookie 的 `Secure` 标记与同源校验，端口要与浏览器访问的地址一致。
 - 两个端口都要在云安全组放行；没有域名时用 IP 自签证书，浏览器需手动继续访问。
 
+## 与 kb-tree 结合
+
+### 服务器工作区
+
+```bash
+# 服务器上以 agent 用户准备 kb-tree 克隆（含 .git），然后建索引
+cd /home/agent/Projects/kb-tree
+python3 tools/kb-index/build_index.py
+# 让 CodeBuddy 以 kb-answer 角色加载提示词（项目记忆导入，CODEBUDDY.local.md 被本地 exclude）
+printf '@%s/prompts/kb-answer.md\n' /home/agent/Projects/codebuddy-service > CODEBUDDY.local.md
+grep -qx CODEBUDDY.local.md .git/info/exclude || echo CODEBUDDY.local.md >> .git/info/exclude
+```
+
+在 `codebuddy.json` 加一个实例：`workspace` 指向 `/home/agent/Projects/kb-tree`，`args` 用默认的 `--acp --permission-mode bypassPermissions`。CodeBuddy 2.192.0 不支持 `--append-system-prompt-file`；提示词靠项目记忆 `CODEBUDDY.local.md` 的 `@绝对路径` 导入 `prompts/kb-answer.md` 生效，会话级 resume/chat 都会重新加载。该实例在 8443 控制台、agent 路由页都可见。
+
+### 写回回流（定时同步）
+
+服务器为 `agent` 用户生成 `~/.ssh/id_ed25519_kbtree` 并把公钥作为可写部署公钥加到 Gitee 的 kb-tree 仓库；`~/.ssh/config` 的 `Host gitee.com` 指向这把 key。然后安装定时器：
+
+```bash
+cd /home/agent/Projects/codebuddy-service
+node scripts/render-service.js deploy/kb-tree-sync.service.tpl \
+  --var REPO_ROOT=/home/agent/Projects/codebuddy-service \
+  --var KB_TREE_REPO=/home/agent/Projects/kb-tree \
+  > ~/.config/systemd/user/kb-tree-sync.service
+cp deploy/kb-tree-sync.timer.tpl ~/.config/systemd/user/kb-tree-sync.timer
+systemctl --user daemon-reload
+systemctl --user enable --now kb-tree-sync.timer
+systemctl --user list-timers kb-tree-sync.timer --no-pager
+```
+
+`scripts/kb-sync.sh` 每 5 分钟运行一次：工作区有改动就 `git add -A` 并提交（作者 `codebuddy-service`），`git fetch` 后若落后上游则 merge，有改动就重建 `index/`，最后 push 到 `origin main`；合并冲突会退出并保留工作区，需要手工解决。桌面侧 `git pull` 即可拿到远程学习沉淀的知识。也可以 `systemctl --user start kb-tree-sync.service` 立即同步一次。
+
+## 服务器只读审查
+
+独立的 `server-audit` 实例（workspace 指向 `/home/agent`）只做只读检查：监听与暴露面、SSH 配置与 authorized_keys、密钥/token 文件权限、nginx/TLS、systemd 与核心服务健康、进程资源、近期敏感变更、未安装更新。提示词 `prompts/server-audit.md` 要求只读、不提权、不打印凭据值；实例参数用 `--disallowedTools` 去掉 Write/Edit/NotebookEdit/WebFetch/WebSearch/ImageGen/VideoGen，Bash 仍靠提示词约束只读。
+
+在 `codebuddy.json` 的 `instances` 加：
+
+```json
+{
+  "workspace_id": 3,
+  "instance": 1,
+  "workspace": "/home/agent",
+  "name": "server-audit",
+  "description": "read-only server security audit",
+  "args": ["--acp", "--permission-mode", "bypassPermissions", "--disallowedTools", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "ImageGen", "VideoGen"]
+}
+```
+
+安装每天 04:00 的定时派发：
+
+```bash
+cd /home/agent/Projects/codebuddy-service
+node scripts/render-service.js deploy/server-audit.service.tpl \
+  --var REPO_ROOT=/home/agent/Projects/codebuddy-service \
+  --var NODE_BIN=/usr/bin/node \
+  --var AUDIT_WORKSPACE_ID=3 \
+  --var AUDIT_INSTANCE=1 \
+  > ~/.config/systemd/user/server-audit.service
+cp deploy/server-audit.timer.tpl ~/.config/systemd/user/server-audit.timer
+systemctl --user daemon-reload
+systemctl --user enable --now server-audit.timer
+```
+
+手动立即审查：`systemctl --user start server-audit.service`（只派工，不等结果）；报告出现在 8443 控制台「报告历史」或 `GET /api/reports`。定时任务只负责派发，审查报告不会自动通知到手机，也不会自动执行修复。
+
 ## agent 侧对接
 
 `agent` core 读取同级 `../codebuddy-service/codebuddy.json` 的 `host`/`port` 与 `data/service-token`，经 HTTP/SSE 拉实例、派工、订阅 Report。路由页只显示服务在线/离线状态，不提供启停按钮；启停由本服务的 systemd unit 负责。环境变量 `CODEBUDDY_SERVICE_REPO`、`CODEBUDDY_SERVICE_URL`、`CODEBUDDY_SERVICE_TOKEN` 可覆盖发现结果。
