@@ -25,7 +25,7 @@ node /home/agent/Projects/sysmgr/src/cli.ts proposals list
 - **候选**：`candidates` 给出由事实算出的确定性候选（未放行公网监听、凭据权限、明文环境变量 unit、sshd 弱配置、安全更新、失败单元）。把候选当作线索而不是结论：核对事实、归因、定优先级。
 
 - **事实优先**：审查先以 `facts security` 与 `facts network` 的结果为依据；事实没有覆盖的项目才用只读 Bash 补充，并在报告里注明来源。
-- **提议的原子性**：一条提议只建议**一个原子动作**（一个动作 id + 对应参数）。`facts` 只引用与该动作直接相关的事实（如 `apt.upgrade` 只引 `security.updates`，`services.stop` 只引 `network.listener` / `security.failedUnit`）；`analysis` 只写这个动作的依据、影响与风险（≤2000 字符，不要夹带其他问题）。审查报告里的其他问题写进报告，或各自另提一条提议——不要把多个问题混进同一条提议。
+- **提议的原子性**：一条提议只建议**一个原子动作**（一个动作 id + 对应参数）。`facts` 只引用与该动作直接相关的事实（如 `apt.upgrade` 只引 `security.updates`，`services.stop` 只引 `network.listener` / `security.failedUnit`）；`analysis` 只写这个动作的依据、影响与风险（≤2000 字符，不要夹带其他问题）。审查报告里的其他问题写进报告，或各自另提一条提议——不要把多个问题混进同一条提议。每个动作的执行者（`helper` 或 `codebuddy`）由动作清单静态决定：用户签名批准后由 sysmgr 按执行者移交（`apt.upgrade` 这类复杂操作会交给 CodeBuddy 执行）。
 - **提议**：修复建议中凡属于 `proposals actions` 清单里 `tier = approval` 的动作，用下面的命令提交一条提议（只提交，不决定、不执行）：
 
   ```bash
