@@ -110,7 +110,7 @@ agent 侧通过同级仓库 `../codebuddy-service` 的 `codebuddy.json` 与 `dat
 
 ## 自管理实例 codebuddy-manager
 
-`prompts/codebuddy-manager.md` 定义一个自管理 worker：在工作区根放 `CODEBUDDY.local.md`（内容 `@/绝对路径/prompts/codebuddy-manager.md`，已 gitignore）并以两个仓库同级目录的 codebuddy-service 为 workspace 建实例即可。它通过本机 HTTP API 查状态、签到、增删实例、看报告与日志、派工；禁止重启自身服务或打印令牌。详见 [`docs/ops.md`](docs/ops.md)。
+`prompts/codebuddy-manager.md` 定义一个自管理 worker：在工作区根放 `CODEBUDDY.local.md`（内容 `@/绝对路径/prompts/codebuddy-manager.md`，已 gitignore）并以两个仓库同级目录的 codebuddy-service 为 workspace 建实例即可。它通过本机 HTTP API 查状态、签到、增删实例、看报告与日志、派工，并管理同机 channel-service（经 `127.0.0.1:18770` admin API 改推送过滤与启停实例，经 agent `127.0.0.1:18765` 的 `channel.setResponse` 设置语义响应条件）；禁止重启自身或 agent-host 服务、打印令牌。详见 [`docs/ops.md`](docs/ops.md)。
 
 ## 服务器只读审查
 
